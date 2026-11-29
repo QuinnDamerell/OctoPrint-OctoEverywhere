@@ -11,7 +11,7 @@ from paho.mqtt.enums import MQTTErrorCode
 from paho.mqtt.reasoncodes import ReasonCode
 
 from .Proto.HttpInitialContext import HttpInitialContext
-from .buffer import Buffer
+from .buffer import Buffer, ByteLikeOrNone
 from .interfaces import ICommandWebsocketProvider, ICommandWebsocketProviderBuilder, IWebSocketClient, WebSocketOpCode
 from .sentry import Sentry
 
@@ -330,7 +330,7 @@ class MqttWebsocketProxy(IWebSocketClient):
 
     def _SendOutgoingMessage(self,
                              proxyMessageType:str,                        # Our proxy messages type.
-                             payload:Optional[bytes]=None,                # The MQTT payload buffer.
+                             payload:ByteLikeOrNone=None,                 # The MQTT payload buffer.
                              reasonCodeList:Optional[List[ReasonCode]]=None, # The MQTT reason code list.
                              mqttMessageId:Optional[int]=None,            # Used for acks, this is the mqtt message id.
                              ackResult:Optional[MQTTErrorCode]=None,      # Used for acks, this is the result.
