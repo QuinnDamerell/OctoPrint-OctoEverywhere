@@ -19,12 +19,12 @@ from octoeverywhere.localip import LocalIpHelper
 from octoeverywhere.mqttmux.tcpbroker import LocalTcpBrokerServer
 from octoeverywhere.notificationshandler import NotificationsHandler
 from octoeverywhere.octoeverywhereimpl import OctoEverywhere
-from octoeverywhere.octohttprequest import OctoHttpRequest
 from octoeverywhere.Proto.ServerHost import ServerHost
 from octoeverywhere.sentry import Sentry
 
 from elegoo_octoeverywhere.elegoorelaywebcamurldetector import ElegooRelayWebcamUrlDetector
 
+from .elegoocc2apirouter import ElegooCc2ApiRouter
 from .elegoocc2client import ElegooCc2Client
 from .elegoocc2commandhandler import ElegooCc2CommandHandler
 from .elegoocc2filemanager import ElegooCc2FileManager
@@ -114,11 +114,7 @@ class ElegooCc2Host(IHostCommandHandler, IPopUpInvoker, IStateChangeHandler):
             )
             Compat.SetMqttWebsocketProxyProviderBuilder(MqttWebsocketProxyProviderBuilder(self.Logger))
 
-            # The Elegoo CC2 runs a HTTP server on 9001 for the websocket and web server on 8080 for the webcam stream.
-            # The frontend isn't served, they ship the frontend HTML with the slicer.
-            OctoHttpRequest.SetLocalOctoPrintPort(9001)
-            OctoHttpRequest.SetLocalHttpProxyPort(8080)
-            OctoHttpRequest.SetLocalHttpProxyIsHttps(False)
+            ElegooCc2ApiRouter.Init()
 
             # For the CC2, we need to send the serial number and access code because they need to be added into the JS in the frontend.
             # These can't change in the plugin unless the user changes them and restarts, so it safe to send them in the handshake.

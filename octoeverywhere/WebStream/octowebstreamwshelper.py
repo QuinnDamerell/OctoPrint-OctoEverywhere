@@ -202,7 +202,6 @@ class OctoWebStreamWsHelper:
             if self.ConnectionAttempt == 1:
                 # If we have an API handler, see if it wants to overwrite the URL.
                 # We have to do this first, because the generated URL might work, but not be the right one.
-                # Right now this is only used for moonraker. MapRelativePathToAbsolutePathIfNeeded will return None if there's nothing to do.
                 apiRouterHandler = Compat.GetApiRouterHandler()
                 if apiRouterHandler is not None:
                     uri = apiRouterHandler.MapRelativePathToAbsolutePathIfNeeded(path, "ws://")

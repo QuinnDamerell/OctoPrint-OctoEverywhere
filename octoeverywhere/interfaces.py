@@ -128,13 +128,10 @@ class IPopUpInvoker(ABC):
 
 class IApiRouteHandler(ABC):
 
-    # Must return an absolute URL if it's being updated, otherwise None.
-    #
-    # This is only needed for relative paths, since absolute paths can't be mapped like this.
-    # Basically the frontend is going to always call the https://<sub>.octoeverywhere.com/<websocket/printer/etc>
-    # Since the subdomain will map the request to the correct instance bound to the moonraker instance, the
-    # plugin can figure which calls are for moonraker and map them to the known instance port.
-    # Note this will be used by both websockets and http calls.
+    # Platforms with known HTTP endpoints can opt out of trying other relay ports on a 404 or connection failure.
+    AllowHttpFallback = True
+
+    # Return the absolute target for a relative HTTP or WebSocket path, or None to use the configured default.
     @abstractmethod
     def MapRelativePathToAbsolutePathIfNeeded(self, relativeUrl:str, protocol:str) -> Optional[str]:
         pass

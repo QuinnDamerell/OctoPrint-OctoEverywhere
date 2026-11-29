@@ -174,7 +174,6 @@ class OctoHttpRequest:
             # or not.
             fallbackUrl = httpProxyProtocol + OctoHttpRequest.LocalHostAddress + ":" +str(OctoHttpRequest.LocalHttpProxyPort) + pathOrUrl
 
-            # Special case for systems with an API router (only moonraker as of now)
             # If the API router wants to redirect the URL, it must be tried first, since the default URL
             # might also work, but might be incorrect.
             apiRouteHandler = Compat.GetApiRouterHandler()
@@ -184,6 +183,8 @@ class OctoHttpRequest:
                     # If we got a redirect URL, make sure it's the first URL, and use the default URL as the fallback.
                     fallbackUrl = url
                     url = reroutedUrl
+                if not apiRouteHandler.AllowHttpFallback:
+                    fallbackUrl = None
 
             # If the two URLs above don't work, we will try to call the server using the local IP since the server might not be bound to localhost.
             # Note we only build the suffix part of the string here, because we don't want to do the local IP detection if we don't have to.

@@ -205,9 +205,6 @@ class ElegooCc2Client:
         ipOrHostname = config.GetStr(Config.SectionCompanion, Config.CompanionKeyIpOrHostname, None)
         if ipOrHostname is not None and len(ipOrHostname) > 0:
             OctoHttpRequest.SetLocalHostAddress(ipOrHostname)
-        OctoHttpRequest.SetLocalOctoPrintPort(80)
-        OctoHttpRequest.SetLocalHttpProxyIsHttps(False)
-        OctoHttpRequest.SetLocalHttpProxyPort(80)
 
         # Build mux + local client.
         # The mux is the one actual MQTT connection to the printer, all others share it.
