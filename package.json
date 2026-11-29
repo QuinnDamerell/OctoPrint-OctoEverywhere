@@ -8,7 +8,7 @@
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
-    "eslint": "10.8.1",
+    "eslint": "10.16.0",
     "globals": "17.9.0",
     "stylelint": "17.14.1",
     "stylelint-config-recommended": "18.0.0"
