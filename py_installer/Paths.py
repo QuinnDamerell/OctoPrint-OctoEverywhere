@@ -1,5 +1,6 @@
 
 import os
+import tempfile
 from typing import List
 
 # A simple holder of commonly used paths.
@@ -30,7 +31,24 @@ class Paths:
     def GetServiceFileFolderPath(context) -> str: #pyright: ignore[reportUnknownParameterType]
         if context.IsCrealityOs(): #pyright: ignore[reportUnknownMemberType]
             if context.OsType.name == "K1" and os.path.isdir(Paths.CrealityOsServiceFilePath_Apps): #pyright: ignore[reportUnknownMemberType]
-                return Paths.CrealityOsServiceFilePath_Apps
+                probeFileDescriptor = None
+                probeFilePath = None
+                try:
+                    probeFileDescriptor, probeFilePath = tempfile.mkstemp(
+                        prefix=".octoeverywhere-write-test-",
+                        dir=Paths.CrealityOsServiceFilePath_Apps)
+                    os.close(probeFileDescriptor)
+                    probeFileDescriptor = None
+                    os.remove(probeFilePath)
+                    return Paths.CrealityOsServiceFilePath_Apps
+                except OSError:
+                    if probeFileDescriptor is not None:
+                        os.close(probeFileDescriptor)
+                    if probeFilePath is not None and os.path.exists(probeFilePath):
+                        try:
+                            os.remove(probeFilePath)
+                        except OSError:
+                            pass
             return Paths.CrealityOsServiceFilePath
         else:
             return Paths.SystemdServiceFilePath
