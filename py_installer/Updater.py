@@ -1,5 +1,7 @@
 import os
+import shutil
 import stat
+import tempfile
 from typing import List, Tuple
 
 from linux_host.version import Version
@@ -45,9 +47,9 @@ class Updater:
             for fileOrDirName in sorted(os.listdir(serviceFolder)):
                 Logger.Debug(f"Searching for OE services to update, found: {fileOrDirName}")
                 fileOrDirNameLower = fileOrDirName.lower()
-                if Configure.c_ServiceCommonName in fileOrDirNameLower and fileOrDirNameLower not in foundServiceNames:
+                if Configure.c_ServiceCommonName in fileOrDirNameLower and fileOrDirName not in foundServiceNames:
                     foundOeServices.append((serviceFolder, fileOrDirName))
-                    foundServiceNames.add(fileOrDirNameLower)
+                    foundServiceNames.add(fileOrDirName)
 
         if len(foundOeServices) == 0:
             Logger.Warn("No local, companion, or Bambu Connect plugins were found on this device.")
@@ -69,19 +71,21 @@ class Updater:
                 Logger.Debug(f"Full service path: {serviceFilePath}")
                 Service.RestartSonicPadService(serviceFilePath, False)
             elif context.OsType == OsTypes.K1:
-                # We need to build the fill name path
                 serviceFilePath = os.path.join(serviceFolder, s)
                 preferredServiceFilePath = os.path.join(Paths.GetServiceFileFolderPath(context), s)
                 if serviceFilePath != preferredServiceFilePath:
-                    Logger.Info(f"Moving service file to the persistent init folder: {preferredServiceFilePath}")
-                    Util.RunShellCommand(f"{serviceFilePath} stop", False)
-                    Util.RunShellCommand("ps -ef | grep 'moonraker_octoeverywhere' | grep -v grep | awk '{print $1}' | xargs -r kill -9", False)
-                    if os.path.exists(preferredServiceFilePath):
-                        raise Exception(f"Refusing to overwrite existing service file: {preferredServiceFilePath}")
-                    os.replace(serviceFilePath, preferredServiceFilePath)
-                    serviceFilePath = preferredServiceFilePath
-                Logger.Debug(f"Full service path: {serviceFilePath}")
-                Service.RestartK1Service(serviceFilePath, False)
+                    # If the preferred apps directory is read-only, keep an existing
+                    # service there running instead of trying to move it to the fallback.
+                    if (serviceFolder == Paths.CrealityOsServiceFilePath_Apps and
+                            preferredServiceFilePath == Paths.CrealityOsServiceFilePath):
+                        Logger.Info("Keeping the existing K1 service in the apps init folder.")
+                        Service.RestartK1Service(serviceFilePath, False)
+                    else:
+                        Logger.Info(f"Moving service file to the persistent init folder: {preferredServiceFilePath}")
+                        self._MigrateK1ServiceFile(serviceFilePath, preferredServiceFilePath)
+                else:
+                    Logger.Debug(f"Full service path: {serviceFilePath}")
+                    Service.RestartK1Service(serviceFilePath, False)
             elif context.OsType == OsTypes.Debian:
                 Service.RestartDebianService(s, False)
             else:
@@ -103,6 +107,53 @@ class Updater:
         Logger.Purple("            Happy Printing!")
         Logger.Header("-------------------------------------------")
         Logger.Blank()
+
+
+    @staticmethod
+    def _MigrateK1ServiceFile(serviceFilePath:str, preferredServiceFilePath:str) -> str:
+        # Stage the copy on the destination filesystem so the final replace cannot
+        # fail with EXDEV when the two init directories are separate mounts.
+        if os.path.exists(preferredServiceFilePath):
+            raise Exception(f"Refusing to overwrite existing service file: {preferredServiceFilePath}")
+
+        stagedServiceFilePath = None
+        try:
+            stagedFileDescriptor, stagedServiceFilePath = tempfile.mkstemp(
+                prefix=".octoeverywhere-stage-",
+                dir=os.path.dirname(preferredServiceFilePath))
+            os.close(stagedFileDescriptor)
+            shutil.copy2(serviceFilePath, stagedServiceFilePath)
+            stagedFileMode = os.stat(stagedServiceFilePath).st_mode
+            os.chmod(
+                stagedServiceFilePath,
+                stagedFileMode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            os.replace(stagedServiceFilePath, preferredServiceFilePath)
+            stagedServiceFilePath = None
+        except Exception:
+            if stagedServiceFilePath is not None and os.path.exists(stagedServiceFilePath):
+                os.remove(stagedServiceFilePath)
+            raise
+
+        # Keep the original file until the new copy has started successfully.
+        try:
+            Service.RestartK1Service(preferredServiceFilePath, True)
+        except Exception:
+            try:
+                if os.path.exists(preferredServiceFilePath):
+                    os.remove(preferredServiceFilePath)
+            except OSError as cleanupError:
+                Logger.Warn("Failed to remove staged K1 service after migration failure. " + str(cleanupError))
+            try:
+                Service.RestartK1Service(serviceFilePath, True)
+            except Exception as rollbackError:
+                Logger.Error("Failed to restart original K1 service after migration failure. " + str(rollbackError))
+            raise
+
+        try:
+            os.remove(serviceFilePath)
+        except OSError as cleanupError:
+            Logger.Warn("Failed to remove old K1 service file after migration. " + str(cleanupError))
+        return preferredServiceFilePath
 
 
     # This function ensures there's an update script placed in the user's root directory, so it's easy for the user to find
