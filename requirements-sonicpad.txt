@@ -17,7 +17,7 @@ dnspython>=2.3.0; python_version < "3.8"
 dnspython>=2.6.1; python_version >= "3.8"
 httpx>=0.24.1
 urllib3>=1.26.20,<2.0.0
-sentry-sdk>=2.20.0,<3
+sentry-sdk>=2.20.0,<4
 pybind11
 # Optional: installed separately using Compression.ZStandardPipPackageString.
 
