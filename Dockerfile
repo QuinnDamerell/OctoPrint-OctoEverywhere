@@ -6,7 +6,7 @@
 #   - Check the python3 version the new alpine release uses. Our deps, like the zstandard version cap, need to support it.
 #   - Check the PR's multi-arch Docker build and compression tests (or push to docker-build to run them manually).
 # Note that ffmpeg is in the alpine community repo, which only gets updates until the next alpine release, so we should stay current.
-FROM alpine:3.24
+FROM alpine:3.25
 
 # Create a non-root user to run, so we don't run as root.
 # There's no need to run as root and it helps some platforms like openshift.
