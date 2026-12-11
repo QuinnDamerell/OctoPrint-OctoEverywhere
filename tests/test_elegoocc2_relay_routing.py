@@ -89,3 +89,59 @@ class TestElegooCc2RelayRouting(unittest.TestCase):
         for path in ("/upload?action=stream", "/?action=streaming", "/?comment=action%3Dstream"):
             with self.subTest(path=path):
                 self.assertIsNone(router.MapRelativePathToAbsolutePathIfNeeded(path, "http://"))
+
+
+class TestElegooCc2FrontendPort(unittest.TestCase):
+    def setUp(self):
+        for patcher in (
+            patch.object(Compat, "_ApiRouterHandler", None),
+            patch.multiple(OctoHttpRequest, LocalHostAddress="192.0.2.1", LocalOctoPrintPort=9001,
+                           LocalHttpProxyPort=8080, LocalHttpProxyIsHttps=False),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+
+    def test_unset_or_stock_port_keeps_the_stock_web_interface(self):
+        for port in (None, 80, 0, 70000):
+            with self.subTest(port=port):
+                ElegooCc2ApiRouter.Init(port)
+                router = Compat.GetApiRouterHandler()
+                for path in ("/", "/index.html", "/api/status"):
+                    self.assertIsNone(router.MapRelativePathToAbsolutePathIfNeeded(path, "http://"))
+                self.assertEqual(OctoHttpRequest.GetLocalOctoPrintPort(), 80)
+
+
+    def test_frontend_port_relays_the_web_interface(self):
+        ElegooCc2ApiRouter.Init(8081)
+        router = Compat.GetApiRouterHandler()
+        for path in ("/", "/index.html", "/api/status?x=1", "/uploads", "/upload/other"):
+            with self.subTest(path=path):
+                self.assertEqual(router.MapRelativePathToAbsolutePathIfNeeded(path, "http://"), f"http://192.0.2.1:8081{path}")
+        # The other listeners do not move.
+        self.assertEqual(router.MapRelativePathToAbsolutePathIfNeeded("/", "ws://"), "ws://192.0.2.1:9001/")
+        cameraPath = "/?action=stream&_t=1"
+        self.assertEqual(router.MapRelativePathToAbsolutePathIfNeeded(cameraPath, "http://"), f"http://192.0.2.1:8080{cameraPath}")
+        self.assertEqual(OctoHttpRequest.GetLocalOctoPrintPort(), 80)
+
+
+    def test_frontend_port_keeps_uploads_on_the_file_api(self):
+        ElegooCc2ApiRouter.Init(8081)
+        router = Compat.GetApiRouterHandler()
+        for path in ("/upload", "/upload?offset=4"):
+            with self.subTest(path=path):
+                self.assertIsNone(router.MapRelativePathToAbsolutePathIfNeeded(path, "http://"))
+        with patch.object(HttpSessions, "GetSession") as getSession:
+            request = getSession.return_value.request
+            request.return_value = makeResponse(200)
+            OctoHttpRequest.MakeHttpCall(logging.getLogger(__name__), "/upload?offset=4", PathTypes.Relative, "PUT", data=Buffer(b"G28\n"))
+        self.assertEqual(request.call_args[0], ("PUT", "http://192.0.2.1:80/upload?offset=4"))
+
+
+    def test_frontend_port_request_goes_to_the_frontend_without_fallback(self):
+        ElegooCc2ApiRouter.Init(8081)
+        with patch.object(HttpSessions, "GetSession") as getSession:
+            getSession.return_value.request.side_effect = [makeResponse(404), makeResponse(200)]
+            result = OctoHttpRequest.MakeHttpCall(logging.getLogger(__name__), "/", PathTypes.Relative, "GET")
+        self.assertEqual(result.StatusCode, 404)
+        self.assertEqual(getSession.call_args_list, [call("http://192.0.2.1:8081/")])
