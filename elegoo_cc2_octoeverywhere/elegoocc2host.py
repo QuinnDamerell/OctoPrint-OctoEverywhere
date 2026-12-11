@@ -114,7 +114,13 @@ class ElegooCc2Host(IHostCommandHandler, IPopUpInvoker, IStateChangeHandler):
             )
             Compat.SetMqttWebsocketProxyProviderBuilder(MqttWebsocketProxyProviderBuilder(self.Logger))
 
-            ElegooCc2ApiRouter.Init()
+            # The stock web interface is on port 80. Community firmware can serve another one on a different port;
+            # setting the relay frontend port to it relays that interface instead (the file API, the camera and the
+            # MQTT WebSocket keep their own listeners).
+            frontendPort = self.Config.GetInt(Config.RelaySection, Config.RelayFrontEndPortKey, ElegooCc2ApiRouter.StockWebPort)
+            if frontendPort is not None and frontendPort != ElegooCc2ApiRouter.StockWebPort:
+                self.Logger.info("Relaying the web interface from frontend port %s", str(frontendPort))
+            ElegooCc2ApiRouter.Init(frontendPort)
 
             # For the CC2, we need to send the serial number and access code because they need to be added into the JS in the frontend.
             # These can't change in the plugin unless the user changes them and restarts, so it safe to send them in the handshake.
