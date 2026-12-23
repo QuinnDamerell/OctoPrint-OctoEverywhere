@@ -22,7 +22,7 @@ pybind11
 # Optional: installed separately using Compression.ZStandardPipPackageString.
 
 # Required only for linux host based plugins, used by the installer and the plugin for setup.
-qrcode<=8.0.0
+qrcode<=8.3.1
 
 # The following are required only for Moonraker
 configparser
