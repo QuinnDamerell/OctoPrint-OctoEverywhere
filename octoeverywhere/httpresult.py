@@ -4,10 +4,9 @@ from typing import Any, Callable, Dict, List, Optional, Union
 
 import requests
 from requests.structures import CaseInsensitiveDict
-from urllib3 import HTTPHeaderDict
 
 from .buffer import Buffer
-from .httpheaderpolicy import HttpHeaderPolicy
+from .httpheaderpolicy import HTTPHeaderDict, HttpHeaderPolicy
 from .streamreadhelper import StreamReadHelper
 from .Proto.DataCompression import DataCompression
 

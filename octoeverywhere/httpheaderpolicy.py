@@ -3,7 +3,12 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Iterable, List, Mapping, Optional, Set, Tuple
 
-from urllib3 import HTTPHeaderDict
+try:
+    from urllib3 import HTTPHeaderDict
+except ImportError:
+    # The Sonic Pad needs urllib3 1.26 for its older OpenSSL. That release only
+    # exposes the duplicate-preserving header type in its internal module.
+    from urllib3._collections import HTTPHeaderDict
 
 
 # When an HTTP decision is unclear, follow nginx first and Cloudflare second, favoring transfer size

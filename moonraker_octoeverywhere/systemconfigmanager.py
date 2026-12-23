@@ -1,7 +1,11 @@
 import os
+import re
 import subprocess
 import logging
 from typing import Set
+
+from octoeverywhere.ostypeidentifier import OsTypeIdentifier
+from octoeverywhere.Proto.OsType import OsType
 
 class SystemConfigManager:
 
@@ -39,6 +43,10 @@ class SystemConfigManager:
         except Exception as e:
             logger.error("Failed to create the virtual env dummy activate file. "+str(e))
 
+        # Moonraker installs Python dependencies directly. Match install.sh so Sonic Pad updates
+        # keep the urllib3 version compatible with the device's older OpenSSL.
+        isSonicPad = OsTypeIdentifier.DetectOsType() == OsType.CrealitySonicPad
+
         # Create the expected update config contents
         # Note that the update_manager extension name and the managed_services names must match, and the must match the systemd service file name.
         #
@@ -48,6 +56,7 @@ class SystemConfigManager:
             'RepoRootFolder': repoRoot,
             'ServiceName' : serviceName,
             'pyVirtEnvRoot' : pyVirtEnvRoot,
+            'RequirementsFile': "requirements-sonicpad.txt" if isSonicPad else "requirements.txt",
         }
         expectedUpdateFileContent = '''\
 [update_manager {ServiceName}]
@@ -60,7 +69,7 @@ origin: https://github.com/QuinnDamerell/OctoPrint-OctoEverywhere.git
 env: {pyVirtEnvRoot}/bin/python
 #virtualenv: {pyVirtEnvRoot}
 # requirements is deprecated for system_dependencies, but for now we can only use one and must use the older option for compat.
-requirements: requirements.txt
+requirements: {RequirementsFile}
 # system_dependencies: moonraker-system-dependencies.json
 install_script: install.sh
 managed_services:
@@ -92,12 +101,20 @@ subscriptions:
             file.write(expectedUpdateFileContent)
         logger.info("No update config found or it was out of date, writing a new file.")
 
-        # Whenever we update the file on disk, also restart moonraker so that it reads it and
-        # pull the update information into the update manager. It's safe to restart moonraker during a print
-        # so this won't effect anything.
-        logger.info("No config file was found on disk, so we are going to attempt to restart moonraker.")
+        # Moonraker reads its update config on startup, so reload it only after a change.
+        # Sonic Pad uses OpenWrt init scripts. The installer copies the Moonraker instance
+        # suffix to the OctoEverywhere service name. Never restart another printer's instance.
+        if isSonicPad:
+            match = re.fullmatch(r"octoeverywhere_service(\.[0-9]+)?", serviceName)
+            if match is None:
+                logger.warning("Unknown Sonic Pad service %s, restart Moonraker to apply the update config.", serviceName)
+                return
+            restartCommand = ["/etc/init.d/moonraker_service" + (match.group(1) or ""), "restart"]
+        else:
+            restartCommand = ["systemctl", "restart", "moonraker"]
+        logger.info("Restarting Moonraker to load the updated config.")
         try:
-            SystemConfigManager._RunShellCommand("systemctl restart moonraker")
+            subprocess.run(restartCommand, check=True)
         except Exception as e:
             logger.warning("Failed to restart moonraker service. "+str(e))
 
@@ -184,10 +201,3 @@ subscriptions:
             logger.error("We tried to update the moonraker config to add our include, but we don't have file permissions. "+str(e))
             return
         logger.info("Our update config include was not found in the moonraker config, so we added it.")
-
-
-    @staticmethod
-    def _RunShellCommand(cmd:str) -> None:
-        status = subprocess.call(cmd, shell=True)
-        if status != 0:
-            raise Exception("Command "+cmd+" failed to execute. Code: "+str(status))

@@ -17,10 +17,9 @@ from unittest.mock import Mock, patch
 
 import octoflatbuffers
 import requests
-from urllib3 import HTTPHeaderDict
 
 from octoeverywhere.buffer import Buffer
-from octoeverywhere.httpheaderpolicy import HttpHeaderPolicy
+from octoeverywhere.httpheaderpolicy import HTTPHeaderDict, HttpHeaderPolicy
 from octoeverywhere.octohttprequest import OctoHttpRequest
 from octoeverywhere.httpresult import HttpResult
 from octoeverywhere.octostreammsgbuilder import OctoStreamMsgBuilder

@@ -71,6 +71,26 @@ jobs:
       run: |
         python -m unittest discover -s tests -v
 
+  sonic_pad:
+    name: Sonic Pad startup and HTTP relay (3.7)
+    runs-on: ubuntu-22.04
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.7.13"
+    - name: Install Sonic Pad dependencies
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install -r requirements-sonicpad.txt
+    # The runner has newer OpenSSL than the Sonic Pad. Check the cap explicitly and
+    # import the host in a fresh process before the test suite installs any stubs.
+    - name: Check Sonic Pad compatibility
+      run: |
+        python -c "import urllib3; assert urllib3.__version__.startswith('1.'), urllib3.__version__"
+        python -c "from moonraker_octoeverywhere.moonrakerhost import MoonrakerHost"
+        python -m unittest -v tests.test_moonraker_update_config tests.test_http_header_relay
+
   modern_python:
     # Exercise current container runtimes without requiring OctoPrint to support them yet.
     name: Unit tests (${{ matrix.python-version }})
