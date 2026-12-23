@@ -69,6 +69,8 @@ These two values must be set as environment vars when you first run the containe
 - `PRINTER_IP=(ip address)`
 - `ACCESS_CODE=(access code)`
 
+If your CC2 is running community firmware with its own web interface, you can set `WEBSERVER_PORT=8081` to open CC2 Control when you click Connect. Set it back to `80` to use the stock Elegoo dashboard.
+
 ### Klipper Companion
 
 To use the Klipper Companion, you need to get the following information.

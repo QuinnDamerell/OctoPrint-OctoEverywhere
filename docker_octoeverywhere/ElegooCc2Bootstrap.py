@@ -11,6 +11,14 @@ class ElegooCc2Bootstrap:
     @staticmethod
     def Bootstrap(logger:logging.Logger, config:Config) -> None:
 
+        # Just like Klipper, only update the frontend port if the user specified one.
+        # Don't carry over the CC1 webserver port if the container was switched to a CC2.
+        webserverPort = os.environ.get("WEBSERVER_PORT", None)
+        if webserverPort is not None:
+            config.SetStr(Config.RelaySection, Config.RelayFrontEndPortKey, webserverPort)
+        elif config.GetStr(Config.SectionElegoo, Config.ElegooPrinterProtocol, None) == Config.ElegooPrinterProtocolCc1:
+            config.SetStr(Config.RelaySection, Config.RelayFrontEndPortKey, "80")
+
         # These are constants that are always used for Elegoo CC2 connect.
         # The CC2 runs an MQTT broker on port 1883
         # Always set these to ensure they override any other settings from other companion modes.

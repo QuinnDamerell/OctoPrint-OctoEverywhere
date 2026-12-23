@@ -136,6 +136,11 @@ class IApiRouteHandler(ABC):
     def MapRelativePathToAbsolutePathIfNeeded(self, relativeUrl:str, protocol:str) -> Optional[str]:
         pass
 
+    # Some frontends check the browser's origin against the exact host and port they listen on.
+    # Return None to use the normal header handling for this request.
+    def GetHttpHostHeader(self, httpInitialContext:HttpInitialContext) -> Optional[str]:
+        return None
+
 
 class ISmartPauseHandler(ABC):
 

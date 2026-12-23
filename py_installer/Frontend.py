@@ -28,10 +28,12 @@ class Frontend:
             Logger.Debug("Skipping frontend setup, there's no frontend for bambu connect.")
             return
 
-        # The elegoo os only allows for one frontend and doesn't have printer access, so we don't need to ask the user.
+        # The CC2 can run a custom web frontend. Don't reset the user's port when they run the installer again.
         if context.IsElegooSetup:
-            Logger.Debug("Skipping frontend setup, elegoo os only allows for one frontend.")
-            frontendPort = "80" if context.ElegooPrinterProtocol == ElegooPrinterProtocols.Cc2 else str(NetworkSearch.c_ElegooDefaultPortStr)
+            frontendPort = NetworkSearch.c_ElegooDefaultPortStr
+            if context.ElegooPrinterProtocol == ElegooPrinterProtocols.Cc2:
+                currentPort, _ = ConfigHelper.TryToGetFrontendDetails(context)
+                frontendPort = currentPort or "80"
             ConfigHelper.WriteFrontendDetails(context, frontendPort, KnownFrontends.Elegoo)
             return
 

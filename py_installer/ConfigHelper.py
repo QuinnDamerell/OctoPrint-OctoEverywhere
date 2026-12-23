@@ -245,7 +245,9 @@ class ConfigHelper:
         try:
             # Load the config, force it to be created if it doesn't exist.
             c = ConfigHelper._GetConfig_CreateIfNotExisting(context)
-            # Write the new values
+            # If this was a CC1, the frontend port was set by us to 3030.
+            if c.GetStr(Config.SectionElegoo, Config.ElegooPrinterProtocol, None) == Config.ElegooPrinterProtocolCc1:
+                c.SetStr(Config.RelaySection, Config.RelayFrontEndPortKey, "80")
             c.SetStr(Config.SectionElegoo, Config.ElegooPrinterProtocol, Config.ElegooPrinterProtocolCc2)
             c.SetStr(Config.SectionElegoo, Config.ElegooCc2AccessCode, accessToken)
             c.SetStr(Config.SectionElegoo, Config.ElegooCc2PrinterSn, printerSn)

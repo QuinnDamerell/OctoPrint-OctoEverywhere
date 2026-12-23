@@ -2,6 +2,7 @@ import logging
 from enum import Enum
 from typing import Dict, List, Optional, Tuple
 
+from ..compat import Compat
 from ..sentry import Sentry
 from ..httpheaderpolicy import HttpHeaderPolicy
 from ..octostreammsgbuilder import OctoStreamMsgBuilder
@@ -33,6 +34,24 @@ class HeaderHelper:
         # Get the count of headers in the message.
         sendHeaders:Dict[str,str] = {}
         if httpInitialContext is not None:
+            octoHostBytes = httpInitialContext.OctoHost()
+            if octoHostBytes is None:
+                raise Exception("Http headers found no OctoHost in http initial context.")
+            hostStr = OctoStreamMsgBuilder.BytesToString(octoHostBytes)
+            if hostStr is None or len(hostStr) == 0:
+                raise Exception("Http headers found an empty Host in http initial context.")
+
+            # A frontend on a different port can require that port in the Host header as well.
+            # Only translate the origin of our own relay page. A cross-site request still needs
+            # to look cross-site to the frontend so it can reject it.
+            relayOrigin = None
+            apiRouter = Compat.GetApiRouterHandler()
+            if apiRouter is not None and protocol == BaseProtocol.Http:
+                frontendHost = apiRouter.GetHttpHostHeader(httpInitialContext)
+                if frontendHost is not None:
+                    hostAddress = frontendHost
+                    relayOrigin = "https://" + hostStr.lower()
+
             requestHeaders:List[Tuple[str, str]] = []
             headersLen = httpInitialContext.HeadersLength()
             # Convert each header and fix them up.
@@ -92,28 +111,18 @@ class HeaderHelper:
                 # Update any headers we need to for the local call.
                 if lowerName == "host" :
                     value = hostAddress
-                if lowerName == "referer" :
-                    value = "http://" + hostAddress
-                if lowerName == "origin" :
-                    value = "http://" + hostAddress
+                if lowerName == "referer" or lowerName == "origin":
+                    if relayOrigin is None or value.lower() == relayOrigin:
+                        value = "http://" + hostAddress
+                    elif lowerName == "referer" and value.lower().startswith(relayOrigin + "/"):
+                        value = "http://" + hostAddress + value[len(relayOrigin):]
 
                 # Add the header. (use the original case)
                 sendHeaders[name] = value
 
-        # The `X-Forwarded-Host` tells the OctoPrint web server we are talking to what it's actual
-        # hostname and port are. This allows it to set outbound urls and references to be correct to the right host.
-        # Note! This can do weird things with redirect! Because the redirect location header will actually reflect this
-        # hostname. So when your doing local testing, this host name must be correct from the service or incorrect redirects
-        # will happen.
-        #
-        # Note that the function CorrectLocationResponseHeaderIfNeeded below depends upon this header!
-        if httpInitialContext is not None:
-            octoHostBytes = httpInitialContext.OctoHost()
-            if octoHostBytes is None:
-                raise Exception("Http headers found no OctoHost in http initial context.")
-            hostStr = OctoStreamMsgBuilder.BytesToString(octoHostBytes)
-            if hostStr is None or len(hostStr) == 0:
-                raise Exception("Http headers found an empty Host in http initial context.")
+            # X-Forwarded-Host tells the local web server the public hostname and port so it can
+            # build URLs and redirects. This must stay the public hostname even if we changed Host above.
+            # Note that the function CorrectLocationResponseHeaderIfNeeded below depends upon this header!
             sendHeaders[HeaderHelper.c_xForwardedForHostHeaderName] = hostStr
             # TODO - For now we can't set this, because it seems to break some setups.
             # ip = httpInitialContext.ForwardedForIp()

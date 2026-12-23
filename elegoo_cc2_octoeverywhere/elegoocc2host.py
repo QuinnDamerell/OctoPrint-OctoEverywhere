@@ -91,10 +91,6 @@ class ElegooCc2Host(IHostCommandHandler, IPopUpInvoker, IStateChangeHandler):
 
             webcamHelper = ElegooCc2WebcamHelper(self.Logger, self.Config)
             WebcamHelper.Init(self.Logger, webcamHelper, localStorageDir)
-            # Setup the stream detector that will modify incoming relay requests if needed.
-            # Same as the CC1 host: Elegoo apps (e.g. OctoApp) request the webcam at "/video",
-            # which must be rewritten to a webcam stream request instead of being relayed.
-            Compat.SetRelayWebcamStreamDetector(ElegooRelayWebcamUrlDetector(self.Logger))
 
             stateTranslator = ElegooCc2StateTranslator(self.Logger)
             self.NotificationHandler = NotificationsHandler(self.Logger, stateTranslator)
@@ -114,14 +110,7 @@ class ElegooCc2Host(IHostCommandHandler, IPopUpInvoker, IStateChangeHandler):
             )
             Compat.SetMqttWebsocketProxyProviderBuilder(MqttWebsocketProxyProviderBuilder(self.Logger))
 
-            ElegooCc2ApiRouter.Init()
-
-            # For the CC2, we need to send the serial number and access code because they need to be added into the JS in the frontend.
-            # These can't change in the plugin unless the user changes them and restarts, so it safe to send them in the handshake.
-            conProperties:Dict[str, Any] = {
-                "access_code": self.Config.GetStrRequired(Config.SectionElegoo, Config.ElegooCc2AccessCode, ""),
-                "sn": self.Config.GetStrRequired(Config.SectionElegoo, Config.ElegooCc2PrinterSn, ""),
-            }
+            conProperties = self._SetupRelay()
 
             OctoEverywhereWsUri = HostCommon.c_OctoEverywhereOctoClientWsUri
             if DevLocalServerAddress_CanBeNone is not None:
@@ -138,6 +127,25 @@ class ElegooCc2Host(IHostCommandHandler, IPopUpInvoker, IStateChangeHandler):
             logging.shutdown()
         except Exception as e:
             print("Exception in logging.shutdown "+str(e))
+
+
+    def _SetupRelay(self) -> Dict[str, str]:
+        # The stock CC2 only has a file server on port 80. Some community firmware also runs
+        # a web frontend on the printer, so let the user set the port just like they can for Klipper.
+        frontendPort = self.Config.GetIntIfInRange(Config.RelaySection, Config.RelayFrontEndPortKey, 80, 1, 65535)
+        ElegooCc2ApiRouter.Init(frontendPort)
+        useCustomFrontend = frontendPort != 80
+        Compat.SetRelayWebcamStreamDetector(ElegooRelayWebcamUrlDetector(self.Logger, useCustomFrontend))
+
+        # Normally the service hosts the Elegoo slicer's page and fills in the access code and serial number.
+        # If the printer has its own frontend we need the service to relay the index page as well.
+        if useCustomFrontend:
+            self.Logger.info("Using the printer's web frontend on port %d.", frontendPort)
+            return {"custom_frontend": "1"}
+        return {
+            "access_code": self.Config.GetStrRequired(Config.SectionElegoo, Config.ElegooCc2AccessCode, ""),
+            "sn": self.Config.GetStrRequired(Config.SectionElegoo, Config.ElegooCc2PrinterSn, ""),
+        }
 
 
     def DoFirstTimeSetupIfNeeded(self) -> None:
