@@ -1,4 +1,5 @@
 import os
+from typing import List
 
 from .Util import Util
 from .Paths import Paths
@@ -17,6 +18,28 @@ class Configure:
     # This MUST be used for all instances running on this device, both local plugins and companions.
     # This also MUST NOT CHANGE, as it's used by the Updater logic to find all of the locally running services.
     c_ServiceCommonName = "octoeverywhere"
+    c_K1ServiceName = f"S66{c_ServiceCommonName}_service"
+
+    # Used by both the updater and uninstaller. Keep the full path since on the K1
+    # the service might still be in the old init folder.
+    @staticmethod
+    def GetExistingServiceFiles(context:Context) -> List[str]:
+        serviceFiles:List[str] = []
+        for folder in context.GetServiceFileFolderPaths():
+            if os.path.isdir(folder) is False:
+                continue
+            for name in sorted(os.listdir(folder)):
+                if context.OsType == OsTypes.K1:
+                    # There's only one service on the K1. Don't pick up old copies or temp files.
+                    if name != Configure.c_K1ServiceName:
+                        continue
+                elif Configure.c_ServiceCommonName not in name.lower():
+                    continue
+                serviceFilePath = os.path.join(folder, name)
+                if os.path.isfile(serviceFilePath):
+                    serviceFiles.append(serviceFilePath)
+        return serviceFiles
+
 
     def Run(self, context:Context) -> None:
 
@@ -101,8 +124,8 @@ class Configure:
             # Note we use 66 to ensure we start after moonraker.
             # This is page for details on the file name: https://docs.oracle.com/cd/E36784_01/html/E36882/init.d-4.html
             # Note the 'S66' string is looked for in the plugin's EnsureUpdateManagerFilesSetup function. So it must not change!
-            context.ServiceName = f"S66{Configure.c_ServiceCommonName}_service"
-            context.ServiceFilePath = os.path.join(Paths.CrealityOsServiceFilePath, context.ServiceName)
+            context.ServiceName = Configure.c_K1ServiceName
+            context.ServiceFilePath = Paths.GetK1ServiceFilePath(context.ServiceName)
         else:
             # For normal setups, use the convention that Klipper users
             # NOTE! For the Update class to work, the name must start with Configure.c_ServiceCommonNamePrefix

@@ -1,11 +1,15 @@
 import os
 import json
 import base64
+import shutil
+import tempfile
+from typing import Optional
 
 from .Util import Util
 from .Logging import Logger
 from .Context import Context, ElegooPrinterProtocols
 from .Context import OsTypes
+from .Paths import Paths
 
 
 # Responsible for creating, running, and ensuring the service is installed and running.
@@ -246,21 +250,67 @@ exit $?
         Logger.Debug("Making the run script executable...")
         Util.RunShellCommand(f"chmod +x {runScriptFilePath}")
 
-        # The file name is specific to the K1 and it's set in the Configure step.
-        Logger.Debug("Service config file contents to write: "+serviceFileContents)
-        Logger.Debug("Creating service file "+context.ServiceFilePath+"...")
-        with open(context.ServiceFilePath, "w", encoding="utf-8") as serviceFile:
-            serviceFile.write(serviceFileContents)
-
-        # Make the script executable.
-        Logger.Debug("Making the service executable...")
-        Util.RunShellCommand(f"chmod +x {context.ServiceFilePath}")
-
-        # Use the common restart logic.
-        Logger.Debug("Starting the service...")
-        Service.RestartK1Service(context.ServiceFilePath)
-
+        context.ServiceFilePath = Service.InstallOrUpdateK1Service(context.ServiceFilePath, serviceFileContents)
         Logger.Info("Service setup and start complete!")
+
+
+    # On newer K1s, files we put in /etc/init.d can disappear on reboot. Move existing
+    # installs to the apps folder when the user runs either the installer or the updater.
+    @staticmethod
+    def InstallOrUpdateK1Service(serviceFilePath:str, serviceFileContents:Optional[str]=None) -> str:
+        serviceName = os.path.basename(serviceFilePath)
+        oldServiceFilePath = os.path.join(Paths.CrealityOsServiceFilePath, serviceName)
+        appsServiceFilePath = os.path.join(Paths.CrealityOsServiceFilePath_K1Apps, serviceName)
+
+        # If the apps folder is now read only, keep using the existing service there.
+        # The args and paths we change on reinstall are in the separate run script.
+        if serviceFilePath == oldServiceFilePath and os.path.isfile(appsServiceFilePath):
+            Service.RestartK1Service(appsServiceFilePath)
+            return appsServiceFilePath
+
+        serviceExists = os.path.isfile(serviceFilePath)
+        hasOldService = serviceFilePath != oldServiceFilePath and os.path.isfile(oldServiceFilePath)
+        if hasOldService and serviceExists and os.path.samefile(serviceFilePath, oldServiceFilePath):
+            hasOldService = False
+
+        # These folders can be on different file systems. Create the new script in the
+        # destination folder and make sure it's executable before we stop anything.
+        if serviceFileContents is not None or (hasOldService and serviceExists is False):
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(serviceFilePath)) as tempFolder:
+                tempFilePath = os.path.join(tempFolder, serviceName)
+                if serviceFileContents is None:
+                    # On an update we can use the existing script as is.
+                    Logger.Info(f"Moving the OctoEverywhere service to {serviceFilePath}")
+                    shutil.copyfile(oldServiceFilePath, tempFilePath)
+                else:
+                    with open(tempFilePath, "w", encoding="utf-8") as serviceFile:
+                        serviceFile.write(serviceFileContents)
+                os.chmod(tempFilePath, 0o755)
+                if os.access(tempFilePath, os.X_OK) is False:
+                    raise Exception(f"Can't run the K1 service from {serviceFilePath}.")
+                os.replace(tempFilePath, serviceFilePath)
+        elif serviceExists is False:
+            raise Exception(f"Failed to find the K1 service file {serviceFilePath}.")
+
+        try:
+            Service.RestartK1Service(serviceFilePath)
+        except Exception:
+            if hasOldService:
+                Logger.Warn("Failed to start the new K1 service. Restarting the old service.")
+                try:
+                    if serviceExists is False:
+                        os.remove(serviceFilePath)
+                finally:
+                    Service.RestartK1Service(oldServiceFilePath)
+            raise
+
+        # Only remove the old script after we know the new one started.
+        if hasOldService:
+            try:
+                os.remove(oldServiceFilePath)
+            except OSError as e:
+                Logger.Warn(f"Failed to remove the old K1 service file {oldServiceFilePath}. {e}")
+        return serviceFilePath
 
 
     @staticmethod

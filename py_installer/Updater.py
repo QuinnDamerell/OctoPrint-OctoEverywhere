@@ -1,6 +1,5 @@
 import os
 import stat
-from typing import List
 
 from linux_host.version import Version
 
@@ -34,17 +33,7 @@ class Updater:
         # Since this takes a while, kick it off now. The pip install can take upwards of 30 seconds.
         OptionalDepsInstaller.TryToInstallDepsAsync(context)
 
-        # Enumerate all service file to find any local plugins, Sonic Pad plugins, companion service files, and bambu service files, since all service files contain this name.
-        # Note GetServiceFileFolderPath will return dynamically based on the OsType detected.
-        # Use sorted, so the results are in a nice user presentable order.
-        foundOeServices:List[str] = []
-        fileAndDirList = sorted(os.listdir(Paths.GetServiceFileFolderPath(context))) #pyright: ignore[reportUnknownMemberType] it can't be typed to prevent circular imports
-        for fileOrDirName in fileAndDirList:
-            Logger.Debug(f"Searching for OE services to update, found: {fileOrDirName}")
-            fileOrDirNameLower = fileOrDirName.lower()
-            if Configure.c_ServiceCommonName in fileOrDirNameLower:
-                foundOeServices.append(fileOrDirName)
-
+        foundOeServices = Configure.GetExistingServiceFiles(context)
         if len(foundOeServices) == 0:
             Logger.Warn("No local, companion, or Bambu Connect plugins were found on this device.")
             raise Exception("No local, companion, or Bambu Connect plugins were found on this device.")
@@ -54,23 +43,19 @@ class Updater:
         OptionalDepsInstaller.WaitForInstallToComplete(timeoutSec=60.0)
 
         Logger.Info("We found the following plugins to update:")
-        for s in foundOeServices:
-            Logger.Info(f"  {s}")
+        for serviceFilePath in foundOeServices:
+            Logger.Info(f"  {serviceFilePath}")
 
         Logger.Info("Restarting services...")
-        for s in foundOeServices:
+        for serviceFilePath in foundOeServices:
             if context.OsType == OsTypes.SonicPad or context.OsType == OsTypes.K2:
-                # We need to build the fill name path
-                serviceFilePath = os.path.join(Paths.CrealityOsServiceFilePath, s)
-                Logger.Debug(f"Full service path: {serviceFilePath}")
                 Service.RestartSonicPadService(serviceFilePath, False)
             elif context.OsType == OsTypes.K1:
-                # We need to build the fill name path
-                serviceFilePath = os.path.join(Paths.CrealityOsServiceFilePath, s)
-                Logger.Debug(f"Full service path: {serviceFilePath}")
-                Service.RestartK1Service(serviceFilePath, False)
+                # Both init folders can have a copy, but there's only one service to restart.
+                Service.InstallOrUpdateK1Service(Paths.GetK1ServiceFilePath(Configure.c_K1ServiceName))
+                break
             elif context.OsType == OsTypes.Debian:
-                Service.RestartDebianService(s, False)
+                Service.RestartDebianService(os.path.basename(serviceFilePath), False)
             else:
                 raise Exception("This OS type doesn't support updating at this time.")
 

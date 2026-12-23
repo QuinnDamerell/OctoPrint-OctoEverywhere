@@ -13,13 +13,7 @@ class Uninstall:
 
     def DoUninstall(self, context:Context) -> None:
         # Ensure there's something to remove first.
-        # Since all service names must use the same identifier in them, we can find any services using the same search.
-        foundOeServices:List[str] = []
-        fileAndDirList = sorted(os.listdir(Paths.GetServiceFileFolderPath(context))) #pyright: ignore[reportUnknownMemberType] it can't be typed to prevent circular imports
-        for fileOrDirName in fileAndDirList:
-            Logger.Debug(f"Searching for OE services to remove, found: {fileOrDirName}")
-            if Configure.c_ServiceCommonName in fileOrDirName.lower():
-                foundOeServices.append(fileOrDirName)
+        foundOeServices = Configure.GetExistingServiceFiles(context)
         if len(foundOeServices) == 0:
             Logger.Warn("No local, companion, or Bambu Connect plugins were found to remove.")
             return
@@ -41,23 +35,27 @@ class Uninstall:
 
         # TODO - We need to cleanup more, but for now, just make sure any services are shutdown.
         Logger.Info("Stopping services...")
-        for serviceFileName in foundOeServices:
+        for serviceFilePath in foundOeServices:
+            serviceFileName = os.path.basename(serviceFilePath)
             if context.OsType == OsTypes.SonicPad or context.OsType == OsTypes.K2:
-                # We need to build the fill name path
-                serviceFilePath = os.path.join(Paths.CrealityOsServiceFilePath, serviceFileName)
                 Logger.Debug(f"Full service path: {serviceFilePath}")
                 Logger.Info(f"Stopping and deleting {serviceFileName}...")
                 Util.RunShellCommand(f"{serviceFilePath} stop", False)
                 Util.RunShellCommand(f"{serviceFilePath} disable", False)
                 os.remove(serviceFilePath)
             elif context.OsType == OsTypes.K1:
-                # We need to build the fill name path
-                serviceFilePath = os.path.join(Paths.CrealityOsServiceFilePath, serviceFileName)
-                Logger.Debug(f"Full service path: {serviceFilePath}")
+                # Don't stop the plugin or delete its files if we can't remove its boot script.
+                for path in foundOeServices:
+                    if Paths.CanWriteServiceFile(os.path.dirname(path)) is False:
+                        raise Exception(f"Can't uninstall OctoEverywhere, the init folder for {path} isn't writable.")
                 Logger.Info(f"Stopping and deleting {serviceFileName}...")
                 Util.RunShellCommand(f"{serviceFilePath} stop", False)
                 Util.RunShellCommand("ps -ef | grep 'moonraker_octoeverywhere' | grep -v grep | awk '{print $1}' | xargs -r kill -9", False)
-                os.remove(serviceFilePath)
+                # Remove both copies if an earlier update left the old service file behind.
+                for path in foundOeServices:
+                    if os.path.lexists(path):
+                        os.remove(path)
+                break
             elif context.OsType == OsTypes.Debian:
                 Logger.Info(f"Stopping and deleting {serviceFileName}...")
                 Util.RunShellCommand("systemctl stop "+serviceFileName, False)

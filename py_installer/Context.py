@@ -1,7 +1,7 @@
 import os
 import json
 from enum import IntEnum
-from typing import Optional
+from typing import List, Optional
 
 from octoeverywhere.telemetry import Telemetry
 
@@ -153,6 +153,19 @@ class Context:
     # Returns true if the OS is Creality OS, aka K1 or Sonic Pad
     def IsCrealityOs(self) -> bool:
         return self.OsType == OsTypes.SonicPad or self.OsType == OsTypes.K1 or self.OsType == OsTypes.K2
+
+
+    # On the K1, Moonraker and OctoEverywhere can be in different init folders.
+    # We need to look in both, even if we can't write to the apps folder.
+    def GetServiceFileFolderPaths(self) -> List[str]:
+        if self.IsCrealityOs() is False:
+            return [Paths.SystemdServiceFilePath]
+        folders = [Paths.CrealityOsServiceFilePath]
+        if self.OsType == OsTypes.K1:
+            appsFolder = Paths.CrealityOsServiceFilePath_K1Apps
+            if os.path.isdir(appsFolder) and os.access(appsFolder, os.R_OK | os.X_OK):
+                folders.insert(0, appsFolder)
+        return folders
 
 
     # Returns true if the target is a companion, bambu connect, or elegoo connect setup.

@@ -179,16 +179,19 @@ class Discovery:
         # The K1 doesn't have moonraker by default, but most users use a 3rd party script to install it.
         # For now we will just assume the setup that the script produces.
         moonrakerServiceFileName = None
-        moonrakerConfigFilePath = None
 
         # The service file should be something like this "/etc/init.d/S56moonraker_service" or "/etc/init.d/moonraker" on the K2
-        for fileOrDirName in os.listdir(Paths.CrealityOsServiceFilePath):
-            fullFileOrDirPath = os.path.join(Paths.CrealityOsServiceFilePath, fileOrDirName)
-            if os.path.isfile(fullFileOrDirPath):
-                if "moonraker" in fileOrDirName.lower():
+        for folder in context.GetServiceFileFolderPaths():
+            if os.path.isdir(folder) is False:
+                continue
+            for fileOrDirName in os.listdir(folder):
+                fullFileOrDirPath = os.path.join(folder, fileOrDirName)
+                if "moonraker" in fileOrDirName.lower() and os.path.isfile(fullFileOrDirPath):
                     Logger.Debug(f"Found service file: {fullFileOrDirPath}")
                     moonrakerServiceFileName = fileOrDirName
                     break
+            if moonrakerServiceFileName is not None:
+                break
 
         moonrakerConfigFilePath = None
         if context.OsType == OsTypes.K1:
@@ -414,7 +417,9 @@ class Discovery:
     def _PrintDebugPaths(self, context:Context) -> None:
         # Print all service files.
         Logger.Debug("Discovery - Service Files")
-        self._PrintAllFilesAndSubFolders(Paths.GetServiceFileFolderPath(context)) #pyright: ignore[reportUnknownMemberType]
+        for folder in context.GetServiceFileFolderPaths():
+            if os.path.isdir(folder):
+                self._PrintAllFilesAndSubFolders(folder)
 
         # We want to print files that might be printer data folders or names of other folders on other systems.
         Logger.Blank()
