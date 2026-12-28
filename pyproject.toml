@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "OctoEverywhere"
-version = "5.4.1"
+version = "5.5.0"
 description = "Free and unlimited remote access, AI print failure detection, iPhone and Android apps, notifications, live streaming, and more!"
 authors = [
     { name = "Quinn Damerell", email = "support@octoeverywhere.com" },
@@ -20,7 +20,7 @@ requires-python = ">=3.7,<4"
 # octowebsocket_client
 #   We forked this package so we could add a flag to disable websocket frame masking when sending messages, which got us a 30% CPU reduction.
 #   For a full list of changes, reasons, and version details, see the repo readme.md
-#   For the source lib, we must be on version 1.6 due to a bug before that version.
+#   The wrapper uses WebSocketApp.cancel_event from the 1.10.0 fork to cancel pending connections.
 #   We also must remain compatible with Python 3.7 for the Sonic pad. For now we are pulling the latest changes and fixing any 3.7 issues.
 # Security minimums (requests, urllib3, dnspython)
 #   pip won't upgrade a package that's already installed unless it no longer satisfies the requirement, so the minimum version is the only way to push
@@ -50,7 +50,7 @@ requires-python = ">=3.7,<4"
 # Note! These also need to stay in sync with requirements.txt, for the most part they should be the exact same!
 #
 dependencies = [
-    "octowebsocket_client==1.9.1",
+    "octowebsocket_client==1.10.0",
     "requests>=2.31.0; python_version < '3.8'",
     "requests>=2.32.4; python_version >= '3.8' and python_version < '3.10'",
     "requests>=2.33.0; python_version >= '3.10'",

@@ -19,7 +19,7 @@ InstallTestDependencyStubs()
 from octoeverywhere.buffer import Buffer
 from octoeverywhere.WebStream.uploadbody import MultipartFormUploadBody, UploadBody
 from octoeverywhere.commandhandler import CommandHandler
-from octoeverywhere.compression import CompressionContext
+from octoeverywhere.compression import CompressionContext, CompressionError
 from octoeverywhere.filesystemcommands import FileSystemCommandHelper, FileSystemTreeBuilder
 from octoeverywhere.interfaces import CommandResponse, FEATURE_PRINT_START
 from octoeverywhere.octohttprequest import OctoHttpRequest
@@ -515,8 +515,24 @@ class TestOctoWebStreamUploadBody(unittest.TestCase):
 
         body.AppendMessage(FakeWebStreamMsg(compressed, DataCompression.Zlib, 20, isDone=True))
 
-        with self.assertRaisesRegex(Exception, "decompressed zlib chunk exceeded expected size"):
+        with self.assertRaisesRegex(CompressionError, "zlib chunk exceeded expected size"):
             body.Finalize()
+
+
+    def test_compressed_upload_rejects_missing_size_or_incomplete_or_trailing_data(self) -> None:
+        chunk = zlib.compress(b"hello")
+        body = UploadBody(self.logger, 1, None, self.compressionContext)
+        self.addCleanup(body.Cleanup)
+        with self.assertRaises(CompressionError):
+            body.AppendMessage(FakeWebStreamMsg(chunk, DataCompression.Zlib, 0, isDone=True))
+
+        for data in (chunk[:-1], chunk + b"junk"):
+            with self.subTest(data=data):
+                body = UploadBody(self.logger, 1, 5, self.compressionContext)
+                self.addCleanup(body.Cleanup)
+                body.AppendMessage(FakeWebStreamMsg(data, DataCompression.Zlib, 5, isDone=True))
+                with self.assertRaises(CompressionError):
+                    body.Finalize()
 
 
     def test_failed_file_decompression_removes_intermediate_temp_file(self) -> None:
@@ -531,7 +547,7 @@ class TestOctoWebStreamUploadBody(unittest.TestCase):
                     body.AppendMessage(FakeWebStreamMsg(b"not-zlib-data", DataCompression.Zlib, 100, isDone=True))
                     self.assertEqual(len(os.listdir(tempDir)), 1)
 
-                    with self.assertRaisesRegex(Exception, "zlib chunk"):
+                    with self.assertRaisesRegex(CompressionError, "zlib chunk"):
                         body.Finalize()
 
                     self.assertEqual(len(os.listdir(tempDir)), 1)

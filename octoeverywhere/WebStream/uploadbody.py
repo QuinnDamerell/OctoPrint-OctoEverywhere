@@ -3,7 +3,6 @@ import logging
 import os
 import threading
 import uuid
-import zlib
 import tempfile
 from urllib.parse import quote
 from typing import Any, BinaryIO, Callable, Dict, List, Optional, Union
@@ -11,7 +10,7 @@ from typing import Any, BinaryIO, Callable, Dict, List, Optional, Union
 from ..memorymanager import MemoryManager
 from ..Proto.DataCompression import DataCompression
 from ..buffer import Buffer, BufferOrNone, ByteLike
-from ..compression import Compression, CompressionContext
+from ..compression import Compression, CompressionContext, CompressionError
 
 UploadBodyOrNone = Union[None, "UploadBody"]
 UploadBodyBufferOrNone = Union[BufferOrNone, "UploadBody"]
@@ -357,7 +356,7 @@ class UploadBody:
         if compressionType != DataCompression.None_:
             originalSizeBytes = int(webStreamMsg.OriginalDataSize())
             if originalSizeBytes <= 0:
-                raise Exception("Compressed upload message had no original data size.")
+                raise CompressionError("Compressed upload message had no original data size.")
             self._hasCompressedChunks = True
 
         projectedUploadBytes = self.UploadBytesReceivedSoFar + originalSizeBytes
@@ -628,33 +627,15 @@ class UploadBody:
         if chunk.CompressionType == DataCompression.None_:
             return rawData
         if chunk.CompressionType == DataCompression.Zlib:
-            return self._ValidateDecompressedChunkSize(chunk, self._DecompressZlibChunk(chunk, rawData))
+            return Compression.DecompressZlib(rawData, chunk.OriginalSizeBytes)
         if chunk.CompressionType == DataCompression.ZStandard:
             return self._ValidateDecompressedChunkSize(chunk, Compression.Get().Decompress(self.CompressionContext, rawData, chunk.OriginalSizeBytes, chunk.IsLastMessage, chunk.CompressionType))
         raise Exception("Unknown upload data compression type: " + str(chunk.CompressionType))
 
 
-    def _DecompressZlibChunk(self, chunk:_UploadChunk, rawData:Buffer) -> Buffer:
-        decompressor = zlib.decompressobj()
-        maxOutputSizeBytes = chunk.OriginalSizeBytes
-        try:
-            data = decompressor.decompress(rawData.Get(), maxOutputSizeBytes + 1)
-            if len(data) <= maxOutputSizeBytes:
-                data += decompressor.flush(maxOutputSizeBytes + 1 - len(data))
-            if len(data) > maxOutputSizeBytes:
-                raise Exception("OctoWebStreamUploadBody decompressed zlib chunk exceeded expected size. expected:"+str(maxOutputSizeBytes)+"; actual at least:"+str(len(data)))
-            if decompressor.eof is False:
-                raise Exception("OctoWebStreamUploadBody zlib chunk did not finish within the expected output size.")
-            if len(decompressor.unused_data) > 0:
-                raise Exception("OctoWebStreamUploadBody zlib chunk had trailing compressed data.")
-        except Exception as e:
-            raise Exception("OctoWebStreamUploadBody failed to decompress zlib chunk: "+str(e)) from e
-        return Buffer(data)
-
-
     def _ValidateDecompressedChunkSize(self, chunk:_UploadChunk, data:Buffer) -> Buffer:
         if len(data) != chunk.OriginalSizeBytes:
-            raise Exception("OctoWebStreamUploadBody decompressed chunk size mismatch. expected:"+str(chunk.OriginalSizeBytes)+"; actual:"+str(len(data)))
+            raise CompressionError("OctoWebStreamUploadBody decompressed chunk size mismatch. expected:"+str(chunk.OriginalSizeBytes)+"; actual:"+str(len(data)))
         return data
 
 

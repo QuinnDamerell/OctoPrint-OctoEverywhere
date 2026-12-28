@@ -43,6 +43,9 @@ class HttpResult():
         self.StatusCode = statusCode
         self._url:str = url
         self._requestLibResponseObj = requestLibResponseObj
+        # A background reader owns the response until its last socket read
+        # finishes. In that case Free() only requests cancellation.
+        self._cancelResponseReader:Optional[Callable[[], None]] = None
         self._didFallback:bool = didFallback
         self._fullBodyBuffer:Optional[Buffer] = None
         self._bodyCompressionType = DataCompression.None_
@@ -327,12 +330,21 @@ class HttpResult():
         return result
 
 
+    def SetResponseReader(self, cancel:Callable[[], None]) -> None:
+        self._cancelResponseReader = cancel
+
+
     # This is the same as calling __exit__, but it can be called manually if not using a with statement.
     # After this is called, the object should not be used anymore, as the body stream is closed and the full body buffer is cleared.
     def Free(self, t:Any=None, v:Any=None, tb:Any=None) -> None:
         # If we have a request lib response object, we should close it to free the underlying socket.
         if self._requestLibResponseObj is not None:
-            self._requestLibResponseObj.__exit__(t, v, tb)
+            if self._cancelResponseReader is None:
+                self._requestLibResponseObj.__exit__(t, v, tb)
+            else:
+                self._cancelResponseReader()
+                self._cancelResponseReader = None
+                self._requestLibResponseObj = None
         # If we have a custom body stream closed callback, we should call it to free the underlying stream.
         if self._customBodyStreamClosedCallback is not None:
             self._customBodyStreamClosedCallback()

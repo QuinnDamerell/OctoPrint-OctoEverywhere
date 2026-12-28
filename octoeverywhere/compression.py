@@ -27,11 +27,12 @@ class CompressionResult:
         self.UncompressedSize = uncompressedSize
 
 
-# The compression context should match the lifespan of the compression operation for a set of data.
-# For example, one websocket should use the same compression context, so it uses one compression stream.
-# This class is not thread safe PER OPERATION so it must only be used by one thread per operation.
-# So only one thread can be doing compression, but another thread can be doing decompression.
-# This class rents shared resources, so it should be used in with the `with` statement in PY to make sure it's cleaned up.
+class CompressionError(Exception):
+    """A single relay stream can no longer encode or decode its payload."""
+
+
+# A WebSocket owns one independent stream per direction. Native zstd operations can
+# release the GIL, so close must wait for both operations, including their callbacks.
 class CompressionContext:
 
     # This is the default value used by the zstandard to indicate the full size of the data is unknown.
@@ -40,9 +41,6 @@ class CompressionContext:
 
     def __init__(self, logger:logging.Logger) -> None:
         self.Logger = logger
-        self.ResourceLock = threading.Lock()
-        # Close can run on another thread. Keep each rented context alive until its operation finishes,
-        # while still allowing compression and decompression to run at the same time.
         self.CompressionLock = threading.Lock()
         self.DecompressionLock = threading.Lock()
         self.IsClosed = False
@@ -51,7 +49,7 @@ class CompressionContext:
         self.Compressor = None
         self.StreamWriter = None
         self.CompressionByteBuffer:Optional[bytes] = None
-        # The compression is more efficient if we know the size of the data of the og data.
+        self.CompressionInputBytes = 0
         self.CompressionTotalSizeOfDataBytes:int = CompressionContext.TOTAL_SIZE_UNKNOWN
 
         # Decompression - can't be shared to be thread safe
@@ -76,50 +74,48 @@ class CompressionContext:
 
 
     def __exit__(self, exc_type:Any, exc_value:Any, traceback:Any):
+        # Reject new work immediately. WebSocket teardown already runs on a background
+        # worker, so waiting here never blocks the session's receive thread.
+        self.IsClosed = True
         with self.CompressionLock, self.DecompressionLock:
-            self._Close(exc_type, exc_value, traceback)
-
-
-    def _Close(self, exc_type:Any, exc_value:Any, traceback:Any):
-        # Free anything that has been allocated in reverse order.
-        # We use a lock to ensure we don't leak any of the resources, especially the rented ones.
-        streamWriter = None
-        compressor = None
-        streamReader = None
-        decompressor = None
-
-        with self.ResourceLock:
-            self.IsClosed = True
-
-            streamWriter = self.StreamWriter
-            compressor = self.Compressor
-            self.StreamWriter = None
-            self.Compressor = None
+            if self.StreamWriter is not None:
+                # A cancelled request or a switch to uncompressed chunks can leave a
+                # partial frame. Finalizing it would violate zstd's size pledge, so only
+                # drop its writer. The compressor didn't fail and can still be pooled,
+                # since zstd resets its session when the next frame starts.
+                if self.CompressionTotalSizeOfDataBytes in (self.TOTAL_SIZE_UNKNOWN, self.CompressionInputBytes):
+                    try:
+                        self.StreamWriter.__exit__(exc_type, exc_value, traceback)
+                    except Exception as e:
+                        # Close only produces a frame trailer, after our final block
+                        # was sent. Do not mask a request error or leak the other codec.
+                        self.Compressor = None
+                        self.Logger.warning("Discarding zstd writer after close failed: %s", e)
+                self.StreamWriter = None
             self.CompressionByteBuffer = None
+            if self.Compressor is not None:
+                Compression.Get().ReturnZStandardCompressor(self.Compressor)
+                self.Compressor = None
 
-            streamReader = self.StreamReader
-            decompressor = self.Decompressor
-            self.StreamReader = None
-            self.Decompressor = None
+            if self.StreamReader is not None:
+                try:
+                    self.StreamReader.__exit__(exc_type, exc_value, traceback)
+                except Exception as e:
+                    self.Decompressor = None
+                    self.Logger.warning("Discarding zstd reader after close failed: %s", e)
+                self.StreamReader = None
             self.DecompressionByteBuffer = None
-            self.DecompressionByteBufferReadPosition = 0
-
-        # Exit them outside of the lock
-        if streamWriter is not None:
-            streamWriter.__exit__(exc_type, exc_value, traceback)
-        if compressor is not None:
-            Compression.Get().ReturnZStandardCompressor(compressor)
-        if streamReader is not None:
-            streamReader.__exit__(exc_type, exc_value, traceback)
-        if decompressor is not None:
-            Compression.Get().ReturnZStandardDecompressor(decompressor)
+            if self.Decompressor is not None:
+                Compression.Get().ReturnZStandardDecompressor(self.Decompressor)
+                self.Decompressor = None
 
 
-    # Ideally, we want to tell the system how much data is being compressed in total.
+    # The HTTP handler may correct this before the first byte if it rewrites the body.
     def SetTotalCompressedSizeOfData(self, totalSizeBytes:int):
-        if self.StreamWriter is not None:
-            raise Exception("CompressionContext SetTotalSizeOfData tried to be set after compression started")
-        self.CompressionTotalSizeOfDataBytes = totalSizeBytes
+        with self.CompressionLock:
+            if self.IsClosed or self.Compressor is not None:
+                raise CompressionError("Cannot set the size of a closed or started compressor")
+            self.CompressionTotalSizeOfDataBytes = totalSizeBytes
 
 
     # This is the callback from stream_writer that get called when it has data to write.
@@ -133,57 +129,58 @@ class CompressionContext:
             self.CompressionByteBuffer += data
 
 
-    # Compresses the data.
-    # Returns a successful CompressionResult or throws
     def Compress(self, data:Buffer) -> CompressionResult:
         with self.CompressionLock:
-            return self._Compress(data)
+            if self.IsClosed:
+                raise CompressionError("The compression context is closed")
+            try:
+                return self._Compress(data)
+            except Exception as e:
+                # Reusing a failed native context can corrupt an unrelated stream.
+                self.IsClosed = True
+                self.StreamWriter = None
+                self.Compressor = None
+                raise CompressionError(f"Zstd compression failed after {self.CompressionInputBytes} bytes") from e
 
 
     def _Compress(self, data:Buffer) -> CompressionResult:
-        # Ensure we are setup.
         startSec = time.time()
-        with self.ResourceLock:
-            if self.IsClosed:
-                raise Exception("The compression context is closed, we can't compress data")
+        if self.Compressor is None:
+            self.Compressor = Compression.Get().RentZStandardCompressor()
             if self.Compressor is None:
-                self.Compressor = Compression.Get().RentZStandardCompressor()
+                raise CompressionError("Failed to rent a zstd compressor")
+
+        source = data.Get()
+        originalDataSize = len(source)
+        total = self.CompressionTotalSizeOfDataBytes
+        if total != self.TOTAL_SIZE_UNKNOWN and self.CompressionInputBytes + originalDataSize > total:
+            raise CompressionError(f"Compressed input exceeds the promised {total} bytes")
+
+        if self.StreamWriter is None and originalDataSize == total:
+            # A complete frame is independent and no output has escaped. Pay for
+            # one fresh compressor only on a codec failure, never during a stream.
+            # pylint: disable=import-outside-toplevel
+            import zstandard as zstd
+            try:
+                resultBuffer = self.Compressor.compress(source)
+            except zstd.ZstdError as e:
+                self.Logger.warning("Retrying %d bytes with a fresh zstd compressor after %s", originalDataSize, e)
+                self.Compressor = Compression.Get().RentZStandardCompressor(forceNew=True)
                 if self.Compressor is None:
-                    raise Exception("CompressionContext failed to rent a compressor")
-
-        # Note the data size of the OG buffer.
-        originalDataSize = len(data.Get())
-
-        # After a lot of testing, we found that the streaming compression about 80% slower, but that's only 0.1ms in most cases.
-        # But if it's an actual stream AND WE ARE DOING MULTIPLE COMPRESSES, it can compress UP TO 300% TIMES BETTER, for example with websocket messages.
-        # If we are only doing one (big) compress, then there's no big compression gain, so we only take a time hit.
-        #
-        # Thus, as a good middle ground, if the buffer input is the exact size as we know the full length is, we do a one time compress.
-        if self.CompressionTotalSizeOfDataBytes == len(data):
-            return CompressionResult(Buffer(self.Compressor.compress(data.Get())), time.time() - startSec, DataCompression.ZStandard, originalDataSize)
-
-        # If the data is size is unknown or this buffer is smaller than it, it's most likely a stream, so the streaming setup works much better.
-        # Since we are passing the size if known, we can't call flush(zstd.FLUSH_FRAME), since the size indicates the expected full frame size.
-        with self.ResourceLock:
-            if self.IsClosed:
-                raise Exception("The compression context is closed, we can't start a stream writer")
+                    raise CompressionError("Failed to create a fresh zstd compressor") from e
+                resultBuffer = self.Compressor.compress(source)
+        else:
+            # Flush a block per message and keep the history for the next one.
             if self.StreamWriter is None:
-                self.StreamWriter = self.Compressor.stream_writer(self, size=self.CompressionTotalSizeOfDataBytes) #pyright: ignore[reportArgumentType]
+                self.StreamWriter = self.Compressor.stream_writer(self, size=total) #pyright: ignore[reportArgumentType]
+            self.StreamWriter.write(source)
+            self.StreamWriter.flush()
+            if self.CompressionByteBuffer is None:
+                raise CompressionError("Zstd did not produce a compressed block")
+            resultBuffer = self.CompressionByteBuffer
+            self.CompressionByteBuffer = None
 
-        # Compress this chunk.
-        self.StreamWriter.write(data.Get())
-
-        # We call flush to get the output that can be independently decompressed, but we don't use the
-        # zstd.FLUSH_FRAME flag. If we used the zstd.FLUSH_FRAME, we would have to make sure the entire length is written.
-        self.StreamWriter.flush()
-
-        # Capture the buffer of the written data.
-        if self.CompressionByteBuffer is None:
-            raise Exception("CompressionContext failed to get a buffer of the compressed data")
-        resultBuffer = self.CompressionByteBuffer
-        self.CompressionByteBuffer = None
-
-        # Done
+        self.CompressionInputBytes += originalDataSize
         return CompressionResult(Buffer(resultBuffer), time.time() - startSec, DataCompression.ZStandard, originalDataSize)
 
 
@@ -222,45 +219,42 @@ class CompressionContext:
         return s
 
 
-    # Given a byte buffer, decompresses the stream and returns the bytes.
     def Decompress(self, data:Buffer, thisMsgUncompressedDataSize:int, isLastMessage:bool) -> Buffer:
         with self.DecompressionLock:
-            return self._Decompress(data, thisMsgUncompressedDataSize, isLastMessage)
-
-
-    def _Decompress(self, data:Buffer, thisMsgUncompressedDataSize:int, isLastMessage:bool) -> Buffer:
-        # Ensure we are setup.
-        isFirstMessage = False
-        with self.ResourceLock:
             if self.IsClosed:
-                raise Exception("The compression context is closed, we can't decompress data")
+                raise CompressionError("The compression context is closed")
+            try:
+                decoded = self._Decompress(data, thisMsgUncompressedDataSize, isLastMessage)
+                if len(decoded) != thisMsgUncompressedDataSize:
+                    raise CompressionError(f"Zstd output size mismatch. Expected {thisMsgUncompressedDataSize}, got {len(decoded)}")
+                return Buffer(decoded)
+            except Exception as e:
+                # A corrupt block invalidates the shared history. Do not replay it
+                # with an empty dictionary or publish a partial result.
+                self.IsClosed = True
+                self.StreamReader = None
+                self.Decompressor = None
+                raise CompressionError(f"Zstd decompression failed for {len(data)} bytes") from e
+            finally:
+                self.DecompressionByteBuffer = None
+
+
+    def _Decompress(self, data:Buffer, expectedSize:int, isLastMessage:bool) -> bytes:
+        if self.Decompressor is None:
+            self.Decompressor = Compression.Get().RentZStandardDecompressor()
             if self.Decompressor is None:
-                isFirstMessage = True
-                self.Decompressor = Compression.Get().RentZStandardDecompressor()
-                if self.Decompressor is None:
-                    raise Exception("CompressionContext failed to rent a decompressor")
+                raise CompressionError("Failed to rent a zstd decompressor")
+            if isLastMessage:
+                return self.Decompressor.decompress(data.Get())
 
-        # Same the the compressor, if this is the first and only message, we use the one time decompress.
-        # This is faster because for some reason using the stream version of the API for just one message is slower.
-        if isFirstMessage and isLastMessage:
-            return Buffer(self.Decompressor.decompress(data.Get()))
+        if self.StreamReader is None:
+            self.StreamReader = self.Decompressor.stream_reader(self) #pyright: ignore[reportArgumentType]
 
-        # If the data is size is unknown or this buffer is smaller than it, it's most likely a stream, so the streaming setup works much better.
-        # Since we are passing the size if known, we can't call flush(zstd.FLUSH_FRAME), since the size indicates the expected full frame size.
-        with self.ResourceLock:
-            if self.IsClosed:
-                raise Exception("The compression context is closed, we can't start a stream reader")
-            if self.StreamReader is None:
-                self.StreamReader = self.Decompressor.stream_reader(self) #pyright: ignore[reportArgumentType]
-
-        # Set the buffer for the decompressor to be read by the read() function
-        # It also really important we reset the read position to 0, since we are setting a new buffer.
+        # Read exactly one message. Asking for more would require the next
+        # message's compressed input, which is not available yet.
         self.DecompressionByteBufferReadPosition = 0
         self.DecompressionByteBuffer = data
-
-        # NOTE! It's important to read exactly the amount we are expecting and nothing more.
-        # The reason is explained in the read() function
-        return Buffer(self.StreamReader.read(thisMsgUncompressedDataSize))
+        return self.StreamReader.read(expectedSize)
 
 
 # A helper class to handle compression for streams.
@@ -361,11 +355,34 @@ class Compression:
         return CompressionResult(Buffer(compressed), time.time() - startSec, DataCompression.Zlib, len(data.Get()))
 
 
+    @staticmethod
+    def DecompressZlib(data:Buffer, expectedSize:int) -> Buffer:
+        # Each WebSocket message or upload chunk contains exactly one complete zlib stream.
+        # The extra byte detects overflow and keeps max_length nonzero for empty messages
+        # (zero means unlimited to zlib). flush() only takes an initial buffer size, not a cap.
+        if expectedSize < 0 or expectedSize >= sys.maxsize:
+            raise CompressionError(f"Invalid zlib chunk size: {expectedSize}")
+        decoder = zlib.decompressobj()
+        try:
+            decoded = decoder.decompress(data.Get(), expectedSize + 1)
+        except zlib.error as e:
+            raise CompressionError(f"Failed to decompress zlib chunk of {len(data)} bytes") from e
+        if len(decoded) > expectedSize:
+            raise CompressionError(f"Decompressed zlib chunk exceeded expected size of {expectedSize} bytes")
+        if not decoder.eof:
+            raise CompressionError("Incomplete zlib chunk")
+        if decoder.unused_data:
+            raise CompressionError("Trailing data after zlib chunk")
+        if len(decoded) != expectedSize:
+            raise CompressionError(f"Zlib output size mismatch. Expected {expectedSize}, got {len(decoded)}")
+        return Buffer(decoded)
+
+
     # Given a buffer of data and the compression type, decompresses it.
     def Decompress(self, compressionContext:CompressionContext, data:Buffer, thisMsgUncompressedDataSize:int, isLastMessage:bool, compressionType:int) -> Buffer:
         # Decompress depending on what type of compression was used.
         if compressionType == DataCompression.Zlib:
-            return Buffer(zlib.decompress(data.Get()))
+            return self.DecompressZlib(data, thisMsgUncompressedDataSize)
         elif compressionType == DataCompression.ZStandard:
             if self.CanUseZStandardLib is False:
                 raise Exception("We tried to decompress data using DataCompression.ZStandard, but we can't support that library on this system.")
@@ -380,12 +397,12 @@ class Compression:
 
     # Returns a compressor or None if it fails to load.
     # The compressor warps the zstandard lib context, they are reusable but not thread safe.
-    def RentZStandardCompressor(self) -> Optional[Any]:
+    def RentZStandardCompressor(self, forceNew:bool=False) -> Optional[Any]:
         if self.CanUseZStandardLib is False:
             return None
         try:
             with self.ZStandardCompressorPoolLock:
-                if len(self.ZStandardCompressorPool) > 0:
+                if not forceNew and len(self.ZStandardCompressorPool) > 0:
                     return self.ZStandardCompressorPool.pop()
 
                 # Report how many we have created for leak detection.

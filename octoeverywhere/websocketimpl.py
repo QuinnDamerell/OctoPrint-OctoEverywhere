@@ -98,6 +98,11 @@ class Client(IWebSocketClient):
                 # the app. Close the late socket itself, even when no callback was supplied.
                 ws.close() #pyright: ignore[reportUnknownMemberType]
                 return
+            # octowebsocket 1.10.0 still reports the last frame's CONT opcode to on_data
+            # even though extract() identified the complete message as TEXT or BINARY.
+            # Correct only this socket's assembled fragments. Keep the library's normal
+            # fast path for single frames and its handling of interleaved control frames.
+            Client._PreserveFragmentOpcode(getattr(ws, "sock", None))
             if weakOnWsOpen is None:
                 return
             strongOnWsOpen = weakOnWsOpen.GetStrongRef()
@@ -146,13 +151,41 @@ class Client(IWebSocketClient):
                                   subprotocols = subProtocolList
         )
         # Close can race the handoff into run_forever, which resets keep_running.
-        # The cancellation signal survives that reset. Older clients ignore it.
-        self.Ws.cancel_event = self.cancelEvent #pyright: ignore[reportAttributeAccessIssue]
+        # In 1.10.0 the library checks this event before dialing and again after the handshake.
+        self.Ws.cancel_event = self.cancelEvent
 
 
     @property
     def isClosed(self) -> bool:
         return self.cancelEvent.is_set()
+
+
+    @staticmethod
+    def _PreserveFragmentOpcode(sock:Any) -> None:
+        assembler = getattr(sock, "cont_frame", None)
+        if assembler is None or getattr(assembler, "fire_cont_frame", True):
+            return
+
+        # Only adapt the library's bound Python method. A different implementation
+        # or a socket we already adapted must keep its existing callback.
+        extract = getattr(getattr(assembler, "extract", None), "__func__", None)
+        if extract is None:
+            return
+
+        try:
+            # Keep no strong reference back to the assembler from its own callback.
+            owner = weakref.ref(assembler)
+
+            def extractMessage(frame:Any) -> Tuple[int, Any]:
+                opcode, complete = extract(owner(), frame)
+                if complete.opcode == WebSocketOpCode.CONT.value:
+                    complete.opcode = opcode
+                return opcode, complete
+
+            assembler.extract = extractMessage
+        except (AttributeError, TypeError):
+            # An immutable socket adapter must still receive the open callback.
+            return
 
 
     # This has it's own function so the caller very explicitly has to call it, rather than it being an init overload.
@@ -216,14 +249,13 @@ class Client(IWebSocketClient):
                 (socket.SOL_SOCKET, socket.SO_RCVBUF, self.c_SocketReceiveBufferBytes),
             ]
 
-            # Some websocket lib builds may not support sockopt. Fall back safely.
             ws.run_forever( #pyright: ignore[reportUnknownMemberType]
                 skip_utf8_validation=True,
                 ping_interval=pingIntervalSec,
                 ping_timeout=pingTimeoutSec,
                 sslopt=sslopt,
                 ping_payload=pingPayload,
-                sockopt=sockopt #pyright: ignore[reportArgumentType] This is the correct type, the websocket lib just doesn't have the correct type hints for it.
+                sockopt=sockopt
                 )
         except Exception as e:
             # There's a compat issue where  run_forever will try to access "isAlive" when the socket is closing

@@ -1,3 +1,4 @@
+import io
 import logging
 import os
 import tempfile
@@ -23,6 +24,7 @@ from tests.test_http_encoding_negotiation import MakeEncodingContext
 
 def makeResponse(statusCode):
     response = Response()
+    response.raw = io.BytesIO()
     response.status_code = statusCode
     return response
 
@@ -188,8 +190,15 @@ class TestElegooCc2RelayRouting(unittest.TestCase):
         Compat.SetApiRouterHandler(DefaultRouter())
         OctoHttpRequest.SetLocalHttpProxyPort(8081)
         with patch.object(HttpSessions, "GetSession") as getSession:
-            getSession.return_value.request.side_effect = [makeResponse(404), makeResponse(200)]
+            original = makeResponse(404)
+            fallback = makeResponse(200)
+            getSession.return_value.request.side_effect = [original, fallback]
             result = OctoHttpRequest.MakeHttpCall(logging.getLogger(__name__), "/status", PathTypes.Relative, "GET")
+
+        self.assertTrue(original.raw.closed)
+        self.assertFalse(fallback.raw.closed)
+        result.Free()
+        self.assertTrue(fallback.raw.closed)
 
         self.assertEqual(result.StatusCode, 200)
         self.assertEqual(getSession.call_args_list, [call("http://192.0.2.1:80/status"), call("http://192.0.2.1:8081/status")])

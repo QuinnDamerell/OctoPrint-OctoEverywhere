@@ -10,6 +10,11 @@ from .buffer import Buffer, BufferOrNone
 from .httpresult import HttpResult
 from .sentry import Sentry
 from .memorymanager import MemoryManager
+from .streamreadhelper import StreamReadHelper
+
+
+class HttpBodyReadError(Exception):
+    """The local server did not finish its response. Never send a clean end-of-body."""
 
 
 # This class can be used to read any Request.Response object stream, no matter the content type.
@@ -32,7 +37,6 @@ class HttpStreamAccumulationReader:
     def __init__(self, logger:logging.Logger, streamId:int, httpResult:HttpResult, accumulationTimeSec:float, maxReturnBufferSizeBytes:Optional[int]=None, maxPendingBufferSizeBytes:Optional[int]=None):
         self.Logger = logger
         self.StreamId = streamId
-        self.HttpResult = httpResult
         self.AccumulationTimeSec = accumulationTimeSec
 
         # We need this max size to ensure the read loop doesn't read a buffer that's too large for the read call to return.
@@ -53,6 +57,7 @@ class HttpStreamAccumulationReader:
         # Set to true when the read is done either from the end of the body or an error.
         # Once true, it will never read again, but we do need to process the BufferList
         self.ReadComplete = False
+        self.ReadFailed = False
 
         # Set when this object has been told to close.
         self.IsClosed = False
@@ -77,51 +82,36 @@ class HttpStreamAccumulationReader:
         if self.ResponseBody is None:
             raise Exception("HttpStreamAccumulationReader was called with a httpResult that has not Response object to read from.")
 
+        # This reader can also be used without a WebStream HTTP helper.
+        StreamReadHelper.PrepareForInterrupt(self.ResponseBody.raw)
+
         # Start the read thread.
         self.debugLog("Starting read thread.")
         self.ReadThread = threading.Thread(target=self.readThreadWorker)
         # Mark it as a daemon to prevent it from stopping PY from shutting down the process if it's the only thread running.
         self.ReadThread.daemon = True
         self.ReadThread.start()
+        # From now on only the worker may close the response, even if the
+        # stream thread exits via an exception while read1() is blocked.
+        httpResult.SetResponseReader(self._InterruptBodyRead)
 
 
-    # Must be called to close the stream reader and clean up the thread.
-    # NOTE - This will also close the stream body to ensure the read thread exists!
-    # IMPORTANT NOTE - This must not block or the main websocket thread will be blocked.
-    def CloseAsync(self):
-        try:
-            self.debugLog("CloseAsync called on HttpStreamAccumulationReader.")
+    # Called on the shared websocket thread. Never block on the socket or join
+    # the reader here. Waking the consumer lets its HttpResult context exit.
+    def CloseAsync(self) -> None:
+        with self.BufferLock:
+            self.IsClosed = True
+            self.BufferDataReadyEvent.set()
+            self.BackpressureRelievedEvent.set()
 
-            # Set the event to break the stream read wait, so it will shutdown.
-            # Call set under lock, to ensure the other thread doesn't clear it without us seeing it.
-            with self.BufferLock:
-                if self.IsClosed:
-                    self.debugLog("CloseAsync called but HttpStreamAccumulationReader is already closed, ignoring this call.")
-                    return
-                self.IsClosed = True
-                self.ReadComplete = True
-                self.BufferDataReadyEvent.set()
 
-            # We need to make sure the http body is closed to ensure the read thread exits.
-            # The response body close CAN BLOCK FOR UP TO THE READ TIME OUT (which we set high) SO IT MUST BE CALLED ON A SEPARATE THREAD.
-            # WE CAN NOT BLOCK IN THIS FUNCTION OR THE MAIN WEBSOCKET WILL BE HUNG.
-            def closeBodyWorker():
-                try:
-                    self.debugLog("Calling raw.close() on the response body.")
-                    if self.ResponseBody is not None:
-                        self.ResponseBody.raw.close()
-                    self.debugLog("raw.close() close complete.")
-                except Exception as e:
-                    self.Logger.info(f"{self.getLogMsgPrefix()} Exception thrown when closing the HTTP response body in HttpStreamAccumulationReader.CloseAsync closeBody thread: {str(e)}")
-            closeBodyThread = threading.Thread(target=closeBodyWorker, daemon=True)
-            closeBodyThread.start()
-
-            # We CAN NOT AND DO NOT WANT TO join the thread because we don't close the HTTP body, and the thread will not return until the body read is done.
-            # Instead, we just set the IsClosed flag and the event, and let the thread exit when the body read is done.
-            self.debugLog("CloseAsync completed on HttpStreamAccumulationReader.")
-
-        except Exception as e:
-            Sentry.OnException(self.getLogMsgPrefix()+ " exception thrown in HttpStreamAccumulationReader.CloseAsync", e)
+    # Called on the HTTP stream thread after the consumer finishes. Wake a
+    # blocked read, but don't close http.client's file from under read1().
+    def _InterruptBodyRead(self) -> None:
+        self.CloseAsync()
+        if self.ReadComplete or self.ResponseBody is None:
+            return
+        StreamReadHelper.InterruptRead(self.ResponseBody.raw)
 
 
     # Reads up to the max buffer size, and will always wait for accumulation.
@@ -173,6 +163,9 @@ class HttpStreamAccumulationReader:
 
                 # Next, check to see if there are new buffers to add to our accumulation list.
                 with self.BufferLock:
+                    # Snapshot EOF together with the queue. A producer appending
+                    # its final bytes and EOF just after this lock must wake us.
+                    readComplete = self.ReadComplete
                     if len(self.BufferList) > 0:
                         # There are buffers to read!
 
@@ -250,7 +243,7 @@ class HttpStreamAccumulationReader:
 
                 # AFTER we have accumulated the buffers, we need to check to see if the read is complete.
                 # This must be done after to ensure that any last buffers are read.
-                if self.ReadComplete:
+                if readComplete:
                     break
 
                 # If we are here, we need to wait for more data or the accumulation time.
@@ -308,8 +301,10 @@ class HttpStreamAccumulationReader:
             return Buffer(finalBuffer)
 
         except Exception as e:
+            if self.IsClosed:
+                return None
             Sentry.OnException(self.getLogMsgPrefix()+ " exception thrown in HttpStreamAccumulationReader. Ending body read.", e)
-            return None
+            raise HttpBodyReadError() from e
 
 
     def debugLog(self, msg:str) -> None:
@@ -325,6 +320,7 @@ class HttpStreamAccumulationReader:
 
     # This is the read thread, where the actual reading from the HTTP response happens.
     def readThreadWorker(self):
+        failed = False
         try:
             self.debugLog("Read thread starting")
 
@@ -334,7 +330,7 @@ class HttpStreamAccumulationReader:
                 raise Exception("HttpStreamAccumulationReader was called with a httpResult that has not Response object to read from.")
 
             # Ensure the response raw object has a read1 function.
-            useRead1 = hasattr(response.raw, "read1")
+            useRead1 = StreamReadHelper.CanTryRead1(response.raw)
             if not useRead1:
                 self.Logger.info(f"{self.getLogMsgPrefix()} Warning: response.raw does not have read1 function, falling back to read. This may impact performance.")
 
@@ -348,7 +344,7 @@ class HttpStreamAccumulationReader:
                     #
                     # We use the max read size so we basically read as much as we can in one call. Since we are sleeping for the accumulation time before each read,
                     # we need to make sure we read a sufficient amount of data each time to keep up.
-                    chunk = response.raw.read1(self.MaxReturnBufferSizeBytes) #pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue] this doesn't exist on PY 3.7
+                    chunk = StreamReadHelper.Read1(response.raw, self.MaxReturnBufferSizeBytes)
                 else:
                     # According to Google some wrappers of the raw object won't have read1, so we fall back to read.
                     # Since read blocks until the requested size is read or the body is done, we read in smaller chunks.
@@ -361,6 +357,8 @@ class HttpStreamAccumulationReader:
 
                 # Append the chunk to the buffer list.
                 with self.BufferLock:
+                    if self.IsClosed:
+                        break
                     self.BufferList.append(chunk)
                     bufferLen = len(chunk)
                     self.BufferListPendingSize += bufferLen
@@ -390,25 +388,31 @@ class HttpStreamAccumulationReader:
 
             # When the loop exits, the body read is complete and the stream is closed.
 
-        except urllib3.exceptions.HTTPError as e:
-            # These happen for a variety of reasons, including the stream being closed.
-            # Don't send it to Sentry.
-            self.Logger.info(f"{self.getLogMsgPrefix()} HTTPError exception thrown in HttpStreamAccumulationReader, ending read. {str(e)}")
-
+        except (urllib3.exceptions.HTTPError, OSError) as e:
+            if not self.IsClosed:
+                failed = True
+                self.Logger.info(f"{self.getLogMsgPrefix()} Upstream HTTP read failed ({type(e).__name__}).")
         except Exception as e:
-            # If the web stream is already closed, don't bother logging the exception.
-            # These exceptions happen for use cases as above, where stream() doesn't close in time and such.
-            # Note the exception can be a timeout, but it can also be a "doesn't have a read" function error bc if the socket gets data the lib will try to call read on a fp that's closed and set to None. :/
-            if self.IsClosed is False:
+            if not self.IsClosed:
+                failed = True
                 Sentry.OnException(self.getLogMsgPrefix()+ " exception thrown in HttpStreamAccumulationReader", e)
         finally:
-
             # Set the event to break the stream read wait, so it will shutdown.
             # Call set under lock, to ensure the other thread doesn't clear it without us seeing it.
             with self.BufferLock:
                 # Ensure we always set this flag, so the web stream will know the body read is done.
+                self.ReadFailed = failed
                 self.ReadComplete = True
                 self.BufferDataReadyEvent.set()
+
+            # Some socket wrappers don't immediately interrupt a blocking
+            # read on shutdown. Always release the connection here, never in
+            # a competing close thread or on the shared websocket thread.
+            if self.ResponseBody is not None:
+                try:
+                    self.ResponseBody.close()
+                except Exception as e:
+                    self.Logger.info(f"{self.getLogMsgPrefix()} HTTP response close failed ({type(e).__name__}).")
 
             try:
                 runTimeSec = time.time() - self.OpenedTimeSec

@@ -1,6 +1,7 @@
 import logging
 from enum import Enum
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from ..compat import Compat
 from ..sentry import Sentry
@@ -16,6 +17,10 @@ from ..Proto.HttpInitialContext import HttpInitialContext
 class BaseProtocol(Enum):
     Http = 1
     WebSocket = 2
+
+
+class InvalidAbsoluteUrlError(ValueError):
+    """An invalid client URL should fail only its own HTTP stream."""
 
 
 class HeaderHelper:
@@ -164,41 +169,37 @@ class HeaderHelper:
         if pathType != PathTypes.Absolute:
             return hostAddress
 
-        # If we have an absolute path, we need to parse the host out of it,
-        # because we don't want to use this device's host name as the host.
+        # Parse only absolute targets. A query or credentials must never become
+        # part of Host, and :8080 is a different port from :80.
+        absoluteUrl = OctoStreamMsgBuilder.BytesToString(httpInitialContext.Path())
+        if not absoluteUrl or absoluteUrl[0].isspace() or any(c in absoluteUrl for c in "\r\n\t"):
+            raise InvalidAbsoluteUrlError()
         try:
-            # Get the URL
-            absoluteUrl = OctoStreamMsgBuilder.BytesToString(httpInitialContext.Path())
-            if absoluteUrl is None or len(absoluteUrl) == 0:
-                raise Exception("GatherRequestHeaders found an absolute path type, but the path was empty.")
+            target = urlsplit(absoluteUrl)
+            port = target.port  # Also validates the port range and syntax.
+            host = target.hostname
+            if not host or target.scheme not in ("http", "https", "ws", "wss"):
+                raise ValueError()
+            authority = target.netloc.rsplit("@", 1)[-1]
+            if "\\" in target.netloc or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in authority):
+                raise ValueError()
+            if port == 0 or authority.endswith(":"):
+                raise ValueError()
+            if "[" in authority:
+                # urlsplit validates the IPv6 literal but may accept junk after ']'.
+                literal = authority if port is None else authority.rsplit(":", 1)[0]
+                if not literal.startswith("[") or not literal.endswith("]"):
+                    raise ValueError()
+                host = literal
+            elif not host.isascii():
+                host = host.encode("idna").decode("ascii")
+        except ValueError as e:
+            raise InvalidAbsoluteUrlError() from e
 
-            # Find the protocol
-            protocolEnd = absoluteUrl.find("://")
-            if protocolEnd == -1:
-                raise Exception("GatherRequestHeaders failed to find protocol in host address.")
-
-            # Move past the ://
-            protocolEnd += 3
-
-            # Find the end, if not found, assume the end of the string.
-            hostEnd = absoluteUrl.find("/", protocolEnd+3)
-            if hostEnd == -1:
-                hostEnd = len(absoluteUrl)
-
-            host = absoluteUrl[protocolEnd:hostEnd]
-
-            # According to the spec, if the port is 80 or 443, it should be omitted.
-            # Otherwise, if there is a port, then it should be included.
-            if host.find(":") != -1:
-                knownPortIndex = host.find(":80")
-                if knownPortIndex == -1:
-                    knownPortIndex = host.find(":443")
-                if knownPortIndex != -1:
-                    host = host[:knownPortIndex]
-            return host
-        except Exception as e:
-            Sentry.OnException("GatherRequestHeaders failed to parse absolute path.", e)
-        return hostAddress
+        defaultPort = 443 if target.scheme in ("https", "wss") else 80
+        if port is not None and port != defaultPort:
+            return f"{host}:{port}"
+        return host
 
 
     # Called only for websockets to get headers.

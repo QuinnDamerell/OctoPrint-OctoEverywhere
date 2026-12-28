@@ -184,6 +184,7 @@ class HttpHeaderRelayTests(unittest.TestCase):
         self.helper = OctoWebStreamHttpHelper.__new__(OctoWebStreamHttpHelper)
         self.helper.Id = 1
         self.helper.Logger = self.logger
+        self.helper.IsClosed = False
         self.helper.BodyReadUseReadInto = True
         self.helper.BodyReadContentFallbackOffset = 0
 

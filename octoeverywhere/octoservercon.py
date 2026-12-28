@@ -344,7 +344,13 @@ class OctoServerCon(IOctoStream):
     def RunBlocking(self):
         # Start the RunFor time checker.
         with RepeatTimer(self.Logger, "OctoServer-RunForTimer", self.RunForTimeCheckerIntervalSec, self.OnRunForTimerCallback) as runForTimeChecker:
-            runForTimeChecker.start()
+            try:
+                runForTimeChecker.start()
+            except RuntimeError as e:
+                # Thread exhaustion must not prevent reconnects. Without the timer the
+                # lifetime is still checked on every disconnect, so a live session may run longer.
+                self.Logger.warning("Server lifetime timer unavailable (%d active threads).", threading.active_count())
+                Sentry.OnException("Failed to start server lifetime timer.", e)
 
             while 1:
                 # Since we want to run forever, we want to make sure any exceptions get caught but then we try again.

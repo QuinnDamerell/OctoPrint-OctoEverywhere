@@ -215,18 +215,17 @@ class OctoWebStreamWsHelper:
                 if OctoHttpRequest.GetLocalHttpProxyIsHttps():
                     protocol = "wss://"
                 uri = protocol + str(OctoHttpRequest.GetLocalhostAddress()) + ":" +str(OctoHttpRequest.GetLocalHttpProxyPort()) + path
-            elif self.ConnectionAttempt == 3:
-                # Attempt 3 will be to try to connect with the device IP.
-                # This is needed if the server isn't bound to localhost, but only the public IP. Try the http proxy port.
-                # Since we are using the public IP, it's more likely that the http proxy port will be bound and not firewalled, since the OctoPrint port is usually internal only.
-                protocol = "ws://"
-                if OctoHttpRequest.GetLocalHttpProxyIsHttps():
-                    protocol = "wss://"
-                uri = protocol + LocalIpHelper.TryToGetLocalIpOfConnectionTarget() + ":" + str(OctoHttpRequest.GetLocalHttpProxyPort()) + path
-            elif self.ConnectionAttempt == 4:
-                # Attempt 4 will be to try to connect with the device IP.
-                # This is needed if the server isn't bound to localhost, but only the public IP. Try the OctoPrint local port as a last attempt.
-                uri = "ws://" + LocalIpHelper.TryToGetLocalIpOfConnectionTarget() + ":" + str(OctoHttpRequest.GetLocalOctoPrintPort()) + path
+            elif self.ConnectionAttempt in (3, 4):
+                # Both remaining fallbacks need a local address. Discovery may fail
+                # during a network change or if the host is out of descriptors.
+                localIp = LocalIpHelper.TryToGetLocalIpOfConnectionTarget()
+                if not localIp:
+                    return None
+                if self.ConnectionAttempt == 3:
+                    protocol = "wss://" if OctoHttpRequest.GetLocalHttpProxyIsHttps() else "ws://"
+                    uri = protocol + localIp + ":" + str(OctoHttpRequest.GetLocalHttpProxyPort()) + path
+                else:
+                    uri = "ws://" + localIp + ":" + str(OctoHttpRequest.GetLocalOctoPrintPort()) + path
             else:
                 # Report the issue and return False to indicate we aren't trying to connect.
                 self.Logger.info(self.getLogMsgPrefix()+" failed to connect to relative path and has nothing else to try.")
