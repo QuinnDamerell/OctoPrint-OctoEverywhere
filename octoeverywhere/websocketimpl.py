@@ -1,11 +1,11 @@
-import queue
+from collections import deque
 import ssl
 import weakref
 import socket
 import time
 import threading
 import logging
-from typing import Any, Dict, List, Callable, Optional, Tuple
+from typing import Any, Deque, Dict, List, Callable, Optional, Tuple
 
 import certifi
 import octowebsocket
@@ -13,7 +13,7 @@ import octowebsocket
 from octowebsocket import WebSocketApp
 
 from .interfaces import WebSocketOpCode, IWebSocketClient
-from .buffer import Buffer, BufferOrNone
+from .buffer import Buffer
 from .weakcallback import WeakCallback
 from .sentry import Sentry
 
@@ -70,27 +70,21 @@ class Client(IWebSocketClient):
         self.clientWsCloseCallback = WeakCallback(onWsClose) if onWsClose else None
         self.wsErrorCallbackLock = threading.Lock()
         self.hasFiredWsErrorCallback = False
+        self.hasFiredCloseCallback = False
         self.hasPendingErrorCallbackFire = False
         self.hasDeferredCloseCallbackDueToPendingErrorCallback = False
         self.disableCertCheck = False
 
         # We use a send queue thread because it allows us to process downloads about 2x faster.
         # This is because the downstream work of the WS can be made faster if it's done in parallel
-        self.SendQueue:queue.Queue[SendQueueContext] = queue.Queue()
-        self.SendQueueLock = threading.Lock()
+        # One lock protects the queue, its byte count and shutdown. This makes admission
+        # atomic with close, and lets us wake blocked producers before waiting on the socket.
+        self.SendQueue:Deque[SendQueueContext] = deque()
+        self.SendQueueLock = threading.Condition()
         self.SendQueueDataSizeBytes = 0
-        self.SendQueueOpen = True
         self.SendQueueThreadHasRun = False
-        self.SendQueueLastBackpressureLogSec = 0.0
-
-        # Used to indicate if the client has started to close this WS. If so, we won't fire
-        # any errors.
-        self.hasClientRequestedClose = False
-
-        # This is used to keep track of this object has been closed.
-        # If this flag is true, this object should not be running and will never run again.
-        self.isClosed = False
-        self.isClosedLock = threading.Lock()
+        self.SendQueueLastBackpressureLogSec = -self.c_SendQueueBackpressureLogIntervalSec
+        self.cancelEvent = threading.Event()
 
         #
         # Important!
@@ -98,11 +92,16 @@ class Client(IWebSocketClient):
         weakSelf = weakref.ref(self)
         weakOnWsOpen = WeakCallback(onWsOpen) if onWsOpen else None
         def OnOpen(ws:WebSocketApp):
+            strongSelf = weakSelf()
+            if strongSelf is None or strongSelf.isClosed:
+                # Older octowebsocket builds can finish connecting after Close detached
+                # the app. Close the late socket itself, even when no callback was supplied.
+                ws.close() #pyright: ignore[reportUnknownMemberType]
+                return
             if weakOnWsOpen is None:
                 return
-            strongSelf = weakSelf()
             strongOnWsOpen = weakOnWsOpen.GetStrongRef()
-            if strongSelf is not None and strongOnWsOpen is not None:
+            if strongOnWsOpen is not None and not strongSelf.isClosed:
                 strongOnWsOpen(strongSelf)
 
         # Note that the API says this only takes one arg, but after looking into the code
@@ -112,13 +111,7 @@ class Client(IWebSocketClient):
             strongSelf = weakSelf()
             if strongSelf is None:
                 return
-            # We need to check this special case.
-            # If the error callback is pending, we need to defer the close callback until the error callback is fired.
-            # Otherwise, we handle the error, kick off the thread to fire the error callback, and then fire close before the error callback.
-            with strongSelf.wsErrorCallbackLock:
-                if strongSelf.hasPendingErrorCallbackFire:
-                    strongSelf.hasDeferredCloseCallbackDueToPendingErrorCallback = True
-                    return
+            strongSelf._Close() #pylint: disable=protected-access
             strongSelf._FireCloseCallback() #pylint: disable=protected-access
 
         weakOnData = WeakCallback(onWsData) if onWsData else None
@@ -132,7 +125,7 @@ class Client(IWebSocketClient):
                 return
             strongSelf = weakSelf()
             strongOnData = weakOnData.GetStrongRef()
-            if strongSelf is not None and strongOnData is not None:
+            if strongSelf is not None and not strongSelf.isClosed and strongOnData is not None:
                 strongOnData(strongSelf, Buffer(buffer), WebSocketOpCode.FromWsLibInt(msgType))
 
         def OnError(ws:WebSocketApp, exception:Exception):
@@ -152,6 +145,14 @@ class Client(IWebSocketClient):
                                   header = headers,
                                   subprotocols = subProtocolList
         )
+        # Close can race the handoff into run_forever, which resets keep_running.
+        # The cancellation signal survives that reset. Older clients ignore it.
+        self.Ws.cancel_event = self.cancelEvent #pyright: ignore[reportAttributeAccessIssue]
+
+
+    @property
+    def isClosed(self) -> bool:
+        return self.cancelEvent.is_set()
 
 
     # This has it's own function so the caller very explicitly has to call it, rather than it being an init overload.
@@ -163,8 +164,7 @@ class Client(IWebSocketClient):
     # Runs the websocket blocking until it closes.
     def RunUntilClosed(self, pingIntervalSec:Optional[int]=None, pingTimeoutSec:Optional[int]=None, pingPayload:str="") -> None:
         #
-        # The client is responsible for sending keep alive pings the server will then pong respond to.
-        # If that's not done, the connection will timeout. We will send a ping every 10 minutes.
+        # The client sends keep-alive pings every 30 seconds by default.
         #
         # skip_utf8_validation=True is important, because otherwise we waste a lot of time doing slow, py based validation code.
         #
@@ -183,17 +183,16 @@ class Client(IWebSocketClient):
         if pingIntervalSec is None or pingIntervalSec <= 0:
             pingIntervalSec = 30
 
-        try:
-            # Start the send queue thread if it hasn't been started.
-            # We only start it once, once it returns this object is dead because it's been closed.
-            # Do this in the try block, so if we fail to start the thread the error is handled.
-            with self.SendQueueLock:
-                if self.SendQueueThreadHasRun is False:
-                    self.SendQueueThreadHasRun = True
-                    # We don't hang on to a ref of the thread because we don't need to and it prevents a potential circular reference that can lead to memory leaks.
-                    thread = threading.Thread(target=self._SendQueueThread, daemon=True)
-                    thread.start()
+        # This client is single-use. A second run must never close the first one's socket.
+        with self.SendQueueLock:
+            if self.SendQueueThreadHasRun:
+                return
+            self.SendQueueThreadHasRun = True
+            ws = self.Ws
 
+        try:
+            if ws is None:
+                return
             # Do validation on the ping interval and timeout.
             # The API requires the timeout be less than the interval.
             if pingTimeoutSec >= pingIntervalSec:
@@ -206,15 +205,10 @@ class Client(IWebSocketClient):
             if self.disableCertCheck:
                 sslopt = {"cert_reqs":  ssl.CERT_NONE, "check_hostname": False}
 
-            # Since some clients use RunAsync, check that we didn't close before the async action started.
-            with self.isClosedLock:
-                if self.isClosed:
-                    return
-
-            # Ensure we still have a ref to the websocket.
-            ws = self.Ws
-            if ws is None:
+            threading.Thread(target=self._SendQueueThread, daemon=True).start()
+            if self.isClosed:
                 return
+
             # Tune TCP behavior for lower-latency sends and better throughput on lossy links.
             sockopt:List[Tuple[int, int, int]] = [
                 (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
@@ -240,33 +234,41 @@ class Client(IWebSocketClient):
             msg = str(e)
             if "'Thread' object has no attribute 'isAlive'" not in msg:
                 self.handleWsError(e)
+        finally:
+            # The peer may have closed cleanly, or startup may have failed before
+            # on_close could run. Both paths must stop the sender and notify once.
+            self._Close()
+            self._FireCloseCallback()
 
 
     # Runs the websocket async.
     def RunAsync(self):
-        t = threading.Thread(target=self.RunUntilClosed, args=())
-        t.daemon = True
-        t.start()
+        try:
+            threading.Thread(target=self.RunUntilClosed, daemon=True).start()
+        except RuntimeError:
+            # The caller can hold a stream lock needed by the callbacks. No run was
+            # started, so clean up and propagate the failure without calling back inline.
+            self._Close()
+            raise
 
 
-    # Closes the websocket.
     def Close(self):
-        self.hasClientRequestedClose = True
-        # Always try to call close, even if we have already done it.
         self._Close()
 
 
-    # Internally used to close and cleanup.
     def _Close(self):
+        with self.SendQueueLock:
+            if self.isClosed:
+                return
+            self.cancelEvent.set()
+            ws = self.Ws
+            self.Ws = None
+            self.SendQueue.clear()
+            self.SendQueueDataSizeBytes = 0
+            self.SendQueueLock.notify_all()
 
-        # Set that we are now closed.
-        with self.isClosedLock:
-            self.isClosed = True
-
-        # Always try to call close, even if we have already done it.
         # Now ensure the websocket is closing. Since it most likely already is, ignore any exceptions.
         try:
-            ws = self.Ws
             if ws is not None:
                 ws.close() #pyright: ignore[reportUnknownMemberType]
         except Exception as e:
@@ -277,32 +279,30 @@ class Client(IWebSocketClient):
             else:
                 Sentry.OnException("Websocket fireWsErrorCallbackThread close exception", e)
 
-        # Always ensure we close the send queue.
-        try:
-            # Push an empty buffer to the send queue, which will close it.
-            self.SendQueue.put(SendQueueContext(None))
-        except Exception as e:
-            Sentry.OnException("Exception while trying to close the send queue.", e)
-
-        # Always explicitly clear the websocket ref to break any cycles and ensure it's cleaned up.
-        self.Ws = None
-
 
     def _FireCloseCallback(self):
+        with self.wsErrorCallbackLock:
+            if self.hasFiredCloseCallback:
+                return
+            if self.hasPendingErrorCallbackFire:
+                self.hasDeferredCloseCallbackDueToPendingErrorCallback = True
+                return
+            self.hasFiredCloseCallback = True
         if self.clientWsCloseCallback:
             cb = self.clientWsCloseCallback.GetStrongRef()
             if cb is not None:
-                cb(self)
+                try:
+                    cb(self)
+                except Exception as e:
+                    Sentry.OnException("Websocket close callback exception", e)
 
 
     # This can be called from our logic internally in this class or from the websocket class itself
     def handleWsError(self, exception:Exception):
 
         with self.wsErrorCallbackLock:
-            # If the client is trying to close this websocket and has made the close call to do so,
-            # we won't fire any more errors out of it. This can happen if a send is trying to send data
-            # at the same time as the socket is closing for example.
-            if self.hasClientRequestedClose:
+            # In-flight I/O can fail during a requested or clean peer close.
+            if self.isClosed or self.hasFiredCloseCallback:
                 return
 
             # Since this callback can be fired from many sources, we want to ensure it only
@@ -341,26 +341,13 @@ class Client(IWebSocketClient):
         except Exception as e :
             Sentry.OnException("Websocket client exception in fireWsErrorCallbackThread", e)
 
-        # Once the error callback is fired, we can now fire the close callback if needed.
-        # Determine if we should fire the close callback while holding the lock,
-        # but actually fire it outside the lock to prevent potential deadlocks.
-        shouldFireCloseCallback = False
-        try:
-            with self.wsErrorCallbackLock:
-                self.hasPendingErrorCallbackFire = False
-                # If the close callback was deferred, we need to fire it now.
-                if self.hasDeferredCloseCallbackDueToPendingErrorCallback:
-                    self.hasDeferredCloseCallbackDueToPendingErrorCallback = False
-                    shouldFireCloseCallback = True
-        except Exception as e:
-            Sentry.OnException("Websocket client exception in fireWsErrorCallbackThread", e)
-
-        # Fire the close callback outside the lock to prevent potential deadlocks
+        # Transition to closed exactly once, without holding a lock across user code.
+        with self.wsErrorCallbackLock:
+            self.hasPendingErrorCallbackFire = False
+            shouldFireCloseCallback = self.hasDeferredCloseCallbackDueToPendingErrorCallback
+            self.hasDeferredCloseCallbackDueToPendingErrorCallback = False
         if shouldFireCloseCallback:
-            try:
-                self._FireCloseCallback()
-            except Exception as e:
-                Sentry.OnException("Websocket client exception in fireWsErrorCallbackThread close callback", e)
+            self._FireCloseCallback()
 
         # Be sure we always close the WS
         self._Close()
@@ -384,92 +371,65 @@ class Client(IWebSocketClient):
 
             queuedDataSizeBytes = self._GetQueuedDataSizeBytes(buffer, msgStartOffsetBytes, msgSize)
 
-            with self.SendQueueLock:
-                while self.SendQueueOpen and self.SendQueueDataSizeBytes > self.c_MaxSendQueueSizeBytes:
-                    # If the send queue is too large, we will block until it goes down. This is to prevent out of memory issues if the producer is producing data faster than the websocket can send it.
-                    # We will check every second, so if the consumer is very slow, we won't be adding more and more data to the queue and eventually run out of memory.
-                    # This also provides back pressure to the producer, which can be useful to prevent it from producing too much data in the first place.
-                    # Report a warning so we can find this happening in users logs, but don't flood logs while blocked.
-                    nowSec = time.time()
-                    if nowSec - self.SendQueueLastBackpressureLogSec >= self.c_SendQueueBackpressureLogIntervalSec:
-                        logger = logging.getLogger("octoeverywhere.websocketimpl")
-                        logger.warning("WebSocket send queue is too large. Blocking until it drains. Current size: %.2f KB", self.SendQueueDataSizeBytes/1024.0)
-                        self.SendQueueLastBackpressureLogSec = nowSec
-                    self.SendQueueLock.release()
-                    time.sleep(0.020) # 20ms
-                    self.SendQueueLock.acquire() #pylint: disable=consider-using-with
+            # Supply the remaining length explicitly for older clients when only
+            # an offset was passed. They otherwise advertise the whole buffer.
+            if msgSize is None and msgStartOffsetBytes is not None:
+                msgSize = queuedDataSizeBytes
 
-                # Ensure the send queue is still open.
-                if not self.SendQueueOpen:
-                    return
+            while True:
+                with self.SendQueueLock:
+                    if self.isClosed:
+                        return
+                    if self.SendQueueDataSizeBytes <= self.c_MaxSendQueueSizeBytes:
+                        self.SendQueue.append(SendQueueContext(buffer, msgStartOffsetBytes, msgSize, optCode, queuedDataSizeBytes))
+                        self.SendQueueDataSizeBytes += queuedDataSizeBytes
+                        if len(self.SendQueue) == 1:
+                            self.SendQueueLock.notify()
+                        return
 
-                # We are going to send, add this to the size.
-                self.SendQueueDataSizeBytes += queuedDataSizeBytes
-
-            self.SendQueue.put(SendQueueContext(buffer, msgStartOffsetBytes, msgSize, optCode, queuedDataSizeBytes))
+                    # Wait for the queue to drain or close. The timeout only rate-limits
+                    # the existing backpressure warning, which runs outside the lock.
+                    nowSec = time.monotonic()
+                    untilLogSec = self.SendQueueLastBackpressureLogSec + self.c_SendQueueBackpressureLogIntervalSec - nowSec
+                    if untilLogSec > 0:
+                        self.SendQueueLock.wait(untilLogSec)
+                        continue
+                    self.SendQueueLastBackpressureLogSec = nowSec
+                    queuedBytes = self.SendQueueDataSizeBytes
+                logger = logging.getLogger("octoeverywhere.websocketimpl")
+                logger.warning("WebSocket send queue is too large. Blocking until it drains. Current size: %.2f KB", queuedBytes/1024.0)
         except Exception as e:
-            # If any exception happens during sending, we want to report the error
-            # and shutdown the entire websocket.
             self.handleWsError(e)
 
 
     def _SendQueueThread(self):
         try:
             while True:
-                # Check if closed under lock before blocking on queue
-                with self.isClosedLock:
+                with self.SendQueueLock:
+                    while not self.SendQueue and not self.isClosed:
+                        self.SendQueueLock.wait()
+                    ws = self.Ws
+                    if ws is None or self.isClosed:
+                        return
+                    context = self.SendQueue.popleft()
+
+                # Keep the in-flight payload in the byte count, but never hold the queue
+                # lock during I/O. Use a zero mask to avoid XOR work on low-end devices.
+                dataToSend:Any = context.Buffer.Get()
+                ws.send(dataToSend, context.OptCode.ToWsLibInt(), False, context.MsgStartOffsetBytes, context.MsgSize)
+                sentBytes = context.QueuedSizeBytes
+                del context, dataToSend  # Do not retain the last large payload while idle.
+                with self.SendQueueLock:
                     if self.isClosed:
                         return
-
-                # Wait on something to send with a timeout to allow periodic closed check.
-                # This prevents the thread from hanging indefinitely if isClosed is set
-                # after the check but before the get() call.
-                try:
-                    context:SendQueueContext = self.SendQueue.get(timeout=1.0)
-                except Exception:
-                    # Timeout occurred, loop back to check isClosed
-                    continue
-
-                # If it's None, that means we are shutting down.
-                if context is None or context.Buffer is None:
-                    return
-
-                dataToSend:Any = context.Buffer.Get()
-                ws = self.Ws
-                if ws is None:
-                    raise Exception("_SendQueueThread has no ws object to send to.")
-
-                # Send it!
-                # Important! We don't want to use the frame mask because it adds about 30% CPU usage on low end devices.
-                # The frame masking was only need back when websockets were used over the internet without SSL.
-                # Our server, OctoPrint, and Moonraker all accept unmasked frames, so its safe to do this for all WS.
-                ws.send(dataToSend, context.OptCode.ToWsLibInt(), False, context.MsgStartOffsetBytes, context.MsgSize)
-
-                # Remove the size of this message from the total size, now that it's sent.
-                with self.SendQueueLock:
-                    self.SendQueueDataSizeBytes -= context.QueuedSizeBytes
-                    if self.SendQueueDataSizeBytes < 0:
-                        self.SendQueueDataSizeBytes = 0
+                    wasFull = self.SendQueueDataSizeBytes > self.c_MaxSendQueueSizeBytes
+                    self.SendQueueDataSizeBytes -= sentBytes
+                    if wasFull and self.SendQueueDataSizeBytes <= self.c_MaxSendQueueSizeBytes:
+                        self.SendQueueLock.notify_all()
         except Exception as e:
-            # If any exception happens during sending, we want to report the error
-            # and shutdown the entire websocket.
             self.handleWsError(e)
         finally:
-            # Mark that we are no longer open, so clients stop queueing data.
-            with self.SendQueueLock:
-                self.SendQueueOpen = False
-                self.SendQueueDataSizeBytes = 0
-
-            # When the send queue closes, make sure the websocket is closed.
-            # This is a safety, in case for some reason the websocket was open and we were told to close.
             self._Close()
-
-            # Be sure to clear the send queue to prevent any potential memory leaks.
-            try:
-                while not self.SendQueue.empty():
-                    self.SendQueue.get_nowait()
-            except Exception:
-                pass
 
 
     # Support using with:
@@ -494,16 +454,16 @@ class Client(IWebSocketClient):
 
 
     def _GetQueuedDataSizeBytes(self, buffer:Buffer, msgStartOffsetBytes:Optional[int], msgSize:Optional[int]) -> int:
-        # If the message size or start offset is not provided, we assume the full buffer is being sent.
-        if msgSize is None or msgStartOffsetBytes is None:
-            return len(buffer.Get())
-        if msgSize < 0 or msgStartOffsetBytes + msgSize > len(buffer.Get()):
-            raise Exception("Invalid websocket send message size.")
-        return msgSize
+        length = len(buffer.Get())
+        offset = 0 if msgStartOffsetBytes is None else msgStartOffsetBytes
+        size = length - offset if msgSize is None else msgSize
+        if offset < 0 or size < 0 or offset + size > length:
+            raise ValueError("Invalid websocket send message size.")
+        return size
 
 
 class SendQueueContext():
-    def __init__(self, buffer:BufferOrNone, msgStartOffsetBytes:Optional[int] = None, msgSize:Optional[int] = None, optCode=WebSocketOpCode.BINARY, queuedSizeBytes:int=0) -> None:
+    def __init__(self, buffer:Buffer, msgStartOffsetBytes:Optional[int] = None, msgSize:Optional[int] = None, optCode=WebSocketOpCode.BINARY, queuedSizeBytes:int=0) -> None:
         self.Buffer = buffer
         self.MsgStartOffsetBytes = msgStartOffsetBytes
         self.MsgSize = msgSize
