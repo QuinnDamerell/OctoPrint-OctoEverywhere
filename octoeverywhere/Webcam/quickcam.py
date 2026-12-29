@@ -95,7 +95,7 @@ class QuickCamManager:
         self.QuickCamMapLock = threading.Lock()
         # Discovery replaces the settings objects on refresh. Key optional streams by
         # those objects so a failed check expires on reconnect or a camera config change.
-        self.MjpegCandidates:WeakKeyDictionary[WebcamSettingItem, QuickCam] = WeakKeyDictionary()
+        self.MjpegCandidates:"WeakKeyDictionary[WebcamSettingItem, QuickCam]" = WeakKeyDictionary()
 
 
     def GetMjpegCandidateStream(self, settings:WebcamSettingItem, url:str) -> HttpResult:
