@@ -60,6 +60,55 @@ class TestMoonrakerStatusErrors(unittest.TestCase):
         self.Client.GetPrinterObjectList.return_value += ["print_task_config", "machine_state_manager"]
 
 
+    def test_structured_activity_uses_existing_status_query_and_clears_when_absent(self) -> None:
+        self.Client.GetPrinterObjectList.return_value.append("display_status")
+        self.Client.GetMoonrakerCompat.return_value.CheckIfPrinterIsWarmingUp_WithPrintStats.return_value = True
+        response = self._QueryResponse({"state": "printing"})
+        display = {"message": "Stale M117", "activity": {"phase": "measuring_bed", "message": " Measuring bed mesh "}}
+        response.GetResult()["status"]["display_status"] = display
+        self.Client.SendJsonRpcRequest.return_value = response
+
+        status = self._GetStatus()
+        self.Client.SendJsonRpcRequest.assert_called_once()
+        self.assertIn("display_status", self.Client.SendJsonRpcRequest.call_args[0][1]["objects"])
+        self.assertEqual(status["State"], "warmingup")
+        self.assertEqual(status["SubState"], "Measuring bed mesh")
+        display["activity"] = None
+        self.assertIsNone(self._GetStatus()["SubState"])
+
+
+    def test_display_message_and_malformed_activity_are_ignored(self) -> None:
+        self.Client.GetPrinterObjectList.return_value.append("display_status")
+        response = self._QueryResponse({"state": "printing"})
+        self.Client.SendJsonRpcRequest.return_value = response
+        for display in (None, "stale", {"message": "M117 text"}, {"activity": "Heating"},
+                        {"activity": {"message": 42}}, {"activity": {"message": "   "}}):
+            with self.subTest(display=display):
+                response.GetResult()["status"]["display_status"] = display
+                self.assertIsNone(self._GetStatus()["SubState"])
+
+
+    def test_activity_does_not_replace_adapter_substate_or_hide_faults(self) -> None:
+        self.Client.GetPrinterObjectList.return_value.append("display_status")
+        for state in ("error", "paused"):
+            with self.subTest(state=state):
+                response = self._QueryResponse({"state": state, "message": "Heater fault"})
+                response.GetResult()["status"]["display_status"] = {"activity": {"message": "Heating chamber"}}
+                self.Client.SendJsonRpcRequest.return_value = response
+                status = self._GetStatus()
+                self.assertEqual(status["Error"], "Heater fault")
+                self.assertIsNone(status["SubState"])
+
+        self._EnableU1()
+        response = self._QueryResponse({"state": "printing"})
+        response.GetResult()["status"].update({
+            "display_status": {"activity": {"message": "Preparing"}},
+            "machine_state_manager": {"action_code": 1},
+        })
+        self.Client.SendJsonRpcRequest.return_value = response
+        self.assertEqual(self._GetStatus()["SubState"], "Homing")
+
+
     def test_standard_pause_and_error_include_message_without_fabricated_vendor_code(self) -> None:
         for state in ("paused", "error"):
             with self.subTest(state=state):
@@ -73,6 +122,7 @@ class TestMoonrakerStatusErrors(unittest.TestCase):
         requestedObjects = self.Client.SendJsonRpcRequest.call_args[0][1]["objects"]
         self.assertIn("print_stats", requestedObjects)
         self.assertIn("webhooks", requestedObjects)
+        self.assertNotIn("display_status", requestedObjects)
 
 
     def test_u1_structured_exception_keeps_clean_reason_and_complete_code(self) -> None:

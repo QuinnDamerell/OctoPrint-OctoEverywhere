@@ -21,6 +21,8 @@ class WebcamSettingItem:
     def __init__(self, name:str = "", snapshotUrl:Optional[str]=None, streamUrl:Optional[str]=None, flipHBool:bool = False, flipVBool:bool = False, rotationInt:int = 0, enabled:bool = True) -> None:
         self.SnapshotUrl = snapshotUrl
         self.StreamUrl = streamUrl
+        # A discovery hint, local to this configuration. Keep the persisted and public webcam schema unchanged.
+        self.Service:Optional[str] = None
         self.FlipH = flipHBool
         self.FlipV = flipVBool
         self.Rotation = rotationInt

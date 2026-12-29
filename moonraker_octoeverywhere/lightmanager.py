@@ -79,47 +79,16 @@ class LightManager:
             # Look for lights in the objects list
             detected_lights: Dict[str, Tuple[str, str]] = {}
             for obj in objects:
-                obj_lower = obj.lower()
-
-                # Check for output_pin objects with common light names
-                if obj_lower.startswith("output_pin "):
-                    pin_name = obj[11:].strip()  # Remove "output_pin " prefix
-                    pin_name_lower = pin_name.lower()
-                    for light_name in self.COMMON_LIGHT_NAMES:
-                        if light_name in pin_name_lower:
-                            detected_lights[pin_name] = ("output_pin", obj)
-                            self.Logger.info(f"LightManager: Detected output_pin light: {pin_name}")
-                            break
-
-                # Check for LED-based lights
-                elif obj_lower.startswith("led "):
-                    led_name = obj[4:].strip()
-                    led_name_lower = led_name.lower()
-                    for light_name in self.COMMON_LIGHT_NAMES:
-                        if light_name in led_name_lower:
-                            detected_lights[led_name] = ("led", obj)
-                            self.Logger.info(f"LightManager: Detected LED light: {led_name}")
-                            break
-
-                # Check for neopixel lights
-                elif obj_lower.startswith("neopixel "):
-                    neopixel_name = obj[9:].strip()
-                    neopixel_name_lower = neopixel_name.lower()
-                    for light_name in self.COMMON_LIGHT_NAMES:
-                        if light_name in neopixel_name_lower:
-                            detected_lights[neopixel_name] = ("neopixel", obj)
-                            self.Logger.info(f"LightManager: Detected neopixel light: {neopixel_name}")
-                            break
-
-                # Check for dotstar lights
-                elif obj_lower.startswith("dotstar "):
-                    dotstar_name = obj[8:].strip()
-                    dotstar_name_lower = dotstar_name.lower()
-                    for light_name in self.COMMON_LIGHT_NAMES:
-                        if light_name in dotstar_name_lower:
-                            detected_lights[dotstar_name] = ("dotstar", obj)
-                            self.Logger.info(f"LightManager: Detected dotstar light: {dotstar_name}")
-                            break
+                light_type, _, name = obj.partition(" ")
+                light_type = light_type.lower()
+                if light_type not in ("output_pin", "led", "neopixel", "dotstar"):
+                    continue
+                # Match chamber_led exactly on Klipper objects so we don't pick up unrelated pins or power devices.
+                name = name.strip()
+                name_lower = name.lower()
+                if name_lower == "chamber_led" or any(hint in name_lower for hint in self.COMMON_LIGHT_NAMES):
+                    detected_lights[name] = (light_type, obj)
+                    self.Logger.info("LightManager: Detected %s light: %s", light_type, name)
 
             # Also check for Moonraker power devices (smart plugs, relays, etc.)
             detected_power_devices = self._DetectPowerDevices()
@@ -256,7 +225,7 @@ class LightManager:
                 power_device_status = self._GetPowerDeviceStatus()
                 if power_device_status:
                     with self.DetectedPowerDevicesLock:
-                        for device_name, _ in self.DetectedPowerDevices:
+                        for device_name in self.DetectedPowerDevices:
                             if device_name in power_device_status:
                                 is_on = power_device_status[device_name]
                                 light_statuses.append(LightStatus(device_name, is_on))

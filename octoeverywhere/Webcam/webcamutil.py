@@ -3,6 +3,8 @@ from typing import Optional
 
 from ..sentry import Sentry
 from ..httpresult import HttpResult
+from ..httpsessions import HttpSessions
+from ..octohttprequest import OctoHttpRequest
 from ..buffer import Buffer
 from ..streamreadhelper import StreamReadHelper
 
@@ -40,12 +42,42 @@ class WebcamUtil:
         0x00, 0x00,
     ])
 
+    @staticmethod
+    def OpenCameraEndpoint(url:str, timeoutSec:float) -> HttpResult:
+        # A derived URL belongs to the same camera. The regular HTTP relay can redirect /api
+        # to Moonraker or retry a missing endpoint on other ports, including the companion itself.
+        if url.startswith("/"):
+            host = OctoHttpRequest.GetLocalhostAddress()
+            if ":" in host and not host.startswith("["):
+                host = "[" + host + "]"
+            scheme = "https" if OctoHttpRequest.GetLocalHttpProxyIsHttps() else "http"
+            url = f"{scheme}://{host}:{OctoHttpRequest.GetLocalHttpProxyPort()}{url}"
+
+        # Use the relay's connection pool and local self-signed certificate policy.
+        response = HttpSessions.GetSession(url).request("GET", url, headers={"Accept-Encoding": "identity"},
+            timeout=timeoutSec, allow_redirects=False, stream=True, verify=False)
+        try:
+            return HttpResult.BuildFromRequestLibResponse(response, url)
+        except Exception:
+            response.close()
+            raise
+
+
+    # Sanity check untrusted candidate responses without decoding an image on the printer.
+    @staticmethod
+    def HasJpegMarkers(image:Buffer) -> bool:
+        # Cameras can pad the last block after EOI. Search only the tail, without
+        # copying or scanning a full-resolution frame.
+        data = image.GetBytesLike()
+        return data.startswith(b"\xff\xd8\xff") and data.rfind(b"\xff\xd9", -1024) >= 3
+
+
     # This will try to read a single jpeg image from a jmpeg stream.
     # The OctoHttpResult should be checked for success before calling this function.
     # Note this WILL NOT close the response object, it's up to the caller to do that.
     # Returns None on failure.
     @staticmethod
-    def GetSnapshotFromStream(logger:logging.Logger, result:HttpResult, validateMultiStreamHeader:bool = True) -> Optional[GetSnapshotFromStreamResult]:
+    def GetSnapshotFromStream(logger:logging.Logger, result:HttpResult, validateMultiStreamHeader:bool = True, expectedBoundary:Optional[bytes]=None) -> Optional[GetSnapshotFromStreamResult]:
         try:
             # Only validate if requested, so we don't have to do this constantly.
             if validateMultiStreamHeader:
@@ -99,6 +131,8 @@ class WebcamUtil:
             #      or boundarydonotcross\r\nContent-Type: image/jpeg\r\nContent-Length: 48861\r\nX-Timestamp: 2122192.753042\r\n\r\n\x00!AVI1\x00\x01...
             # The \r\n\r\n sequence ends the headers, so add 4 bytes for it to get the full header length.
             headerStrSize += 4
+            if expectedBoundary is not None and not headerBuffer[:headerStrSize].lstrip(b"\r\n").startswith(b"--" + expectedBoundary + b"\r\n"):
+                return None
 
             # Try to find the size of this chunk.
             frameSizeInt = 0

@@ -125,6 +125,22 @@ class MoonrakerCommandHandler(IPlatformCommandHandler):
         return activeName
 
 
+    # Some Klipper builds report a live activity, such as leveling the bed. The top-level
+    # display_status.message can be an old M117 message, so only use the structured activity.
+    @staticmethod
+    def _GetDisplayActivity(status:Dict[str, Any]) -> Optional[str]:
+        display = status.get("display_status")
+        if not isinstance(display, dict):
+            return None
+        activity = cast(Dict[str, Any], display).get("activity")
+        if not isinstance(activity, dict):
+            return None
+        message = cast(Dict[str, Any], activity).get("message")
+        if not isinstance(message, str):
+            return None
+        return message.strip() or None
+
+
     def GetCurrentJobStatus(self, includeMaterialSystem:bool=False) -> Union[int, None, Dict[str, Any]]:
 
         # Build the query objects dict, including light objects if available
@@ -144,6 +160,8 @@ class MoonrakerCommandHandler(IPlatformCommandHandler):
         if adapter is not None:
             for objectName in adapter.GetStatusQueryObjects():
                 query_objects[objectName] = None
+        if printerObjects is not None and "display_status" in printerObjects:
+            query_objects["display_status"] = None
 
         # Add every extruder this printer has, so a tool changing printer reports the active tool's temp
         # rather than always reporting the one named "extruder".
@@ -228,6 +246,8 @@ class MoonrakerCommandHandler(IPlatformCommandHandler):
         # Some Klipper forks expose a richer machine/action state in a custom object.
         # Keep this additive as SubState so the core Moonraker state mapping remains stable.
         subState_CanBeNone = adapter.GetPrinterSubState(statusObjectOrEmptyDict) if adapter is not None else None
+        if subState_CanBeNone is None and state != "error" and errorStr is None and platformErrorCode is None:
+            subState_CanBeNone = self._GetDisplayActivity(statusObjectOrEmptyDict)
 
         # Get current layer info
         # None = The platform doesn't provide it.

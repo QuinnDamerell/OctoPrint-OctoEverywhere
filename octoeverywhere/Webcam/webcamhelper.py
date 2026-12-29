@@ -2,8 +2,10 @@ import os
 import json
 import logging
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from ..sentry import Sentry
+from .go2rtc import Go2Rtc
 from .webcamutil import WebcamUtil
 from .quickcam import QuickCamManager
 from ..octohttprequest import OctoHttpRequest
@@ -138,24 +140,26 @@ class WebcamHelper:
 
 
     def _GetWebcamStreamInternal(self, webcamSettingsObj:WebcamSettingItem) -> HttpResultOrNone:
+        url = webcamSettingsObj.StreamUrl
+        if not url:
+            return HttpResult.Error(404, "")
+        go2rtc = Go2Rtc.TryParse(url, webcamSettingsObj.Service)
+        if go2rtc is not None:
+            # Never return the HTML player or feed a signaling socket to a camera protocol.
+            # A clean stream failure lets Quick View and Live Links continue with stills.
+            return QuickCamManager.Get().GetMjpegCandidateStream(webcamSettingsObj, go2rtc.StreamUrl)
+        if Go2Rtc.IsService(webcamSettingsObj.Service):
+            # A player with a missing or ambiguous source can still have a valid snapshot.
+            if url.lower().startswith(("ws://", "wss://")) or url.partition("?")[0].endswith(Go2Rtc.c_PlayerPaths):
+                return HttpResult.Error(404, "")
+
         # First, check if this webcam URL needs to be handled by the QuickCam system.
         result = QuickCamManager.Get().TryGetStream(webcamSettingsObj)
         if result is not None:
             return result
 
-        # Try to get the URL from the settings.
-        webcamStreamUrl = webcamSettingsObj.StreamUrl
-        if webcamStreamUrl is not None:
-            # Try to make a standard http call with this stream url
-            # Use use this HTTP call helper system because it might be somewhat tricky to know
-            # Where to actually make the webcam request in terms of IP and port.
-            # We use the allow redirects flag to make the API more robust, since some webcam images might need that.
-            #
-            # Whatever this returns, the rest of the request system will handle it, since it's expecting the OctoHttpRequest object
-            return OctoHttpRequest.MakeHttpCall(self.Logger, webcamStreamUrl, OctoHttpRequest.GetPathType(webcamStreamUrl), "GET", {}, allowRedirects=True)
-
-        # If we can't get the webcam stream URL, return None to fail out the request.
-        return None
+        # Keep the existing relay routing and redirects for explicitly configured streams.
+        return OctoHttpRequest.MakeHttpCall(self.Logger, url, OctoHttpRequest.GetPathType(url), "GET", {}, allowRedirects=True)
 
 
     # Tries to get a snapshot from the system using the snapshot URL or falling back to the mjpeg stream.
@@ -173,14 +177,28 @@ class WebcamHelper:
 
 
     def _GetSnapshotInternal(self, webcamSettingsObj:WebcamSettingItem) -> HttpResultOrNone:
+        go2rtc = Go2Rtc.TryParse(webcamSettingsObj.StreamUrl, webcamSettingsObj.Service)
+        if go2rtc is not None and (not webcamSettingsObj.SnapshotUrl or webcamSettingsObj.SnapshotUrl == go2rtc.SnapshotUrl):
+            # The JPEG endpoint works independently of MJPEG. Don't open a stream for a snapshot.
+            try:
+                with WebcamUtil.OpenCameraEndpoint(go2rtc.SnapshotUrl, timeoutSec=5.0) as snapshot:
+                    if snapshot.StatusCode == 200 and snapshot.Headers.get("Content-Type", "").lower().partition(";")[0].strip() == "image/jpeg":
+                        snapshot.ReadAllContentFromStreamResponse(self.Logger, maxBodySizeBytes=WebcamUtil.c_MaxSnapshotFrameSizeBytes)
+                        if snapshot.FullBodyBuffer is not None and WebcamUtil.HasJpegMarkers(snapshot.FullBodyBuffer):
+                            return snapshot.CreateReplayCopy()
+            except Exception as e:
+                self.Logger.debug("Failed to fetch go2rtc snapshot (%s).", type(e).__name__)
+            return None
+
         # First, check if this webcam URL needs to be handled by the QuickCam system.
-        result = QuickCamManager.Get().TryToGetSnapshot(webcamSettingsObj)
+        allowStreamFallback = go2rtc is None and not Go2Rtc.IsService(webcamSettingsObj.Service)
+        result = QuickCamManager.Get().TryToGetSnapshot(webcamSettingsObj, allowStreamFallback=allowStreamFallback)
         if result is not None:
             return result
 
         # Next, try to get the snapshot using the string defined in settings.
         snapshotUrl = webcamSettingsObj.SnapshotUrl
-        if snapshotUrl is not None:
+        if snapshotUrl:
             # Try to make a standard http call with this snapshot url
             # Use use this HTTP call helper system because it might be somewhat tricky to know
             # Where to actually make the webcam request in terms of IP and port.
@@ -191,10 +209,12 @@ class WebcamHelper:
 
             if octoHttpResult is not None and octoHttpResult.StatusCode == 200:
                 return octoHttpResult
+            if octoHttpResult is not None:
+                octoHttpResult.Free()
 
         # If getting the snapshot from the snapshot URL fails, try getting a single frame from the mjpeg stream
         streamUrl = webcamSettingsObj.StreamUrl
-        if streamUrl is None:
+        if not streamUrl or not allowStreamFallback:
             self.Logger.debug("Snapshot helper failed to get a snapshot from the snapshot URL, but we also don't have a stream URL.")
             return None
         return self._GetSnapshotFromStream(streamUrl)
@@ -377,22 +397,17 @@ class WebcamHelper:
         if streamUrl is None:
             return None
 
-        # try to find anything with /webrtc in it, which is a pretty unique signature for camera-streamer
-        streamUrlLower = streamUrl.lower()
-        webRtcLocation = streamUrlLower.find("/webrtc")
-        if webRtcLocation == -1:
-            return None
-
-        # Since just /webrtc is vague, make sure there's no more paths after the webrtc
-        forwardSlashAfterWebrtc = streamUrlLower.find('/', webRtcLocation + 1)
-        if forwardSlashAfterWebrtc != -1:
-            # If there's another / after the /webrtc chunk, this isn't camera streamer.
+        # Match the camera-streamer endpoint only. A player, signaling API or query
+        # parameter containing "/webrtc" has different semantics.
+        parts = urlsplit(streamUrl)
+        path = parts.path.lower()
+        if not path.endswith("/webrtc") or path.endswith("/api/webrtc"):
             return None
 
         # This is camera-streamer.
         # We want to preserver the URL before the /webrtc, and only replace the /webrtc.
         # This should be something like /webcam/webrtc or /camera/webrtc, but it might also be /webcam2/webrtc or something else.
-        possibleStreamUrl = streamUrl[:webRtcLocation] + "/stream"
+        possibleStreamUrl = parts._replace(path=parts.path[:-len("/webrtc")] + "/stream", query="", fragment="").geturl()
 
         # Some versions of camera streamer use /webcam/stream, others need /webcam/stream.mjpg, like on the Snapmaker U1 custom firmware.
         # So we need to first try /stream and see if it's a valid jmpeg stream, and if not try /stream.mjpg

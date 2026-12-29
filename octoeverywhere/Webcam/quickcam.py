@@ -8,6 +8,8 @@ import socket
 import time
 import os
 import signal
+from email.message import Message
+from weakref import WeakKeyDictionary
 
 from enum import Enum
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -91,16 +93,33 @@ class QuickCamManager:
         self.WebcamPlatformHelperInterface = webcamPlatformHelperInterface
         self.QuickCamMap:Dict[str, QuickCam] = {}
         self.QuickCamMapLock = threading.Lock()
+        # Discovery replaces the settings objects on refresh. Key optional streams by
+        # those objects so a failed check expires on reconnect or a camera config change.
+        self.MjpegCandidates:WeakKeyDictionary[WebcamSettingItem, QuickCam] = WeakKeyDictionary()
+
+
+    def GetMjpegCandidateStream(self, settings:WebcamSettingItem, url:str) -> HttpResult:
+        with self.QuickCamMapLock:
+            qc = self.MjpegCandidates.get(settings)
+            if qc is None or qc.Url != url:
+                # Discovery URLs are stable. Preserve the exact query, including any
+                # credentials or source parameters unknown to the cache-buster filter.
+                qc = QuickCam(self.Logger, url, self.WebcamPlatformHelperInterface, isMjpegCandidate=True)
+                self.MjpegCandidates[settings] = qc
+        result = WebcamStreamInstance(self.Logger, qc).StartWebRequest()
+        return result if result is not None else HttpResult.Error(404, url)
 
 
     # Given the webcam settings item, this will check if the settings item needs to use any of the supported QuickCam streaming capture methods.
     # On success, this will return a complete OctoHttpResult object, otherwise None
-    def TryToGetSnapshot(self, webcamSettingsItem:WebcamSettingItem) -> HttpResultOrNone:
+    def TryToGetSnapshot(self, webcamSettingsItem:WebcamSettingItem, allowStreamFallback:bool=True) -> HttpResultOrNone:
         # To know if we need to use Quick cam, we check the protocols.
         # We check both the snapshot and streaming URL, since we can get a snapshot from either
         url = webcamSettingsItem.SnapshotUrl
         t = QuickCam.GetStreamTypeFromUrl(url)
         if t == QuickCamStreamTypes.NotSupported:
+            if not allowStreamFallback:
+                return None
             url = webcamSettingsItem.StreamUrl
             t = QuickCam.GetStreamTypeFromUrl(url)
             if t == QuickCamStreamTypes.NotSupported:
@@ -215,10 +234,12 @@ class QuickCam(IQuickCam):
     c_StallMonitorThreadCheckIntervalSec = 5
 
 
-    def __init__(self, logger:logging.Logger, url:str, webcamPlatformHelperInterface:IWebcamPlatformHelper) -> None:
+    def __init__(self, logger:logging.Logger, url:str, webcamPlatformHelperInterface:IWebcamPlatformHelper, isMjpegCandidate:bool=False) -> None:
         self.Logger = logger
         self.WebcamPlatformHelperInterface = webcamPlatformHelperInterface
-        self.Type = QuickCam.GetStreamTypeFromUrl(url)
+        self.IsMjpegCandidate = isMjpegCandidate
+        self.RetryAfterSec = 0.0
+        self.Type = QuickCamStreamTypes.JMPEG if isMjpegCandidate else QuickCam.GetStreamTypeFromUrl(url)
         self.Url = url
         self.Lock = threading.Lock()
         self.ImageReady = threading.Event()
@@ -264,6 +285,13 @@ class QuickCam(IQuickCam):
         img = self.CurrentImage
         if img is not None:
             return img
+
+        # Only one short attempt for an inferred endpoint. The existing capture thread
+        # verifies the first frame, then continues on the same connection for all viewers.
+        if self.IsMjpegCandidate:
+            self._ensureCaptureThreadRunning()
+            self.ImageReady.wait(3.0)
+            return self.CurrentImage
 
         # We will try to kick the thread twice, just incase it was in the middle of cleaning
         # up when we called _ensureCaptureThreadRunning the first time.
@@ -322,6 +350,10 @@ class QuickCam(IQuickCam):
         with self.Lock:
             if self.IsCaptureThreadRunning:
                 return
+            if self.IsMjpegCandidate:
+                if time.monotonic() < self.RetryAfterSec:
+                    return
+                self.ImageReady.clear()
             self.Logger.info("QuickCam capture thread starting.")
             self.IsCaptureThreadRunning = True
             self.CaptureThreadGeneration += 1
@@ -330,7 +362,7 @@ class QuickCam(IQuickCam):
             t.daemon = True
             t.start()
             # We only use this thread for jmpeg right now, since it's the only one that can stall and we can do something about (for Elegoo)
-            if self.Type == QuickCamStreamTypes.JMPEG:
+            if self.Type == QuickCamStreamTypes.JMPEG and not self.IsMjpegCandidate:
                 m = threading.Thread(target=self._stallMonitor, args=(captureThreadGeneration, ), name=f"QuickCamCaptureThread-StallMonitor-{self.Type}")
                 m.daemon = True
                 m.start()
@@ -359,11 +391,12 @@ class QuickCam(IQuickCam):
                     self.Logger.debug("QuickCam capture thread started for Websocket. %s", self.Url)
                     camImpl = QuickCam_WebSocket(self.Logger)
                 elif self.Type == QuickCamStreamTypes.JMPEG:
-                    self.Logger.debug("QuickCam capture thread started for JMPEG. %s", self.Url)
-                    camImpl = QuickCam_Jmpeg(self.Logger)
+                    self.Logger.debug("QuickCam capture thread started for JMPEG.")
+                    camImpl = QuickCam_Jmpeg(self.Logger, self.IsMjpegCandidate)
                     # The elegoo webcam server doesn't like us to stream too long, so set a short-ish max time
                     # remember the client streams will not be effected, there will only be a small gap in the stream images.
-                    maxSingleStreamTimeSec = 30
+                    if not self.IsMjpegCandidate:
+                        maxSingleStreamTimeSec = 30
                 else:
                     self.Logger.error("Quick cam tried to start a capture thread with an unsupported type. "+self.Url)
                     return
@@ -405,6 +438,13 @@ class QuickCam(IQuickCam):
                                 break
 
                     except Exception as e:
+                        if self.IsMjpegCandidate and self.CurrentImage is None:
+                            # A go2rtc-compatible service may only expose stills. Avoid
+                            # repeated probes, but allow transient failures to recover.
+                            status = camImpl.HttpResult.StatusCode if isinstance(camImpl, QuickCam_Jmpeg) and camImpl.HttpResult is not None else None
+                            self.RetryAfterSec = time.monotonic() + (600 if status in (404, 405, 501) else 30)
+                            self.Logger.debug("Optional MJPEG stream unavailable (HTTP %s, %s).", status, type(e).__name__)
+                            return
                         # We have seen times where random errors are returned, like on boot or if the stream is opened too soon after closing.
                         # This exception block is designed to eat any connection or buffer parsing errors, eat them, and try again.
                         self.Logger.warning("Exception in QuickCam capture thread. "+str(e))
@@ -412,18 +452,16 @@ class QuickCam(IQuickCam):
         except Exception as e:
             Sentry.OnException("Exception in QuickCam capture thread. ", e)
         finally:
-            # Before exit the thread...
-            # Note that order is important here!
-            # Ensure we clear the image ready event and running flag.
-            shouldClearCurrentImage = False
+            # Clear this generation's image before another capture can start.
             with self.Lock:
                 if self.CaptureThreadGeneration == captureThreadGeneration:
-                    self.ImageReady.clear()
+                    self.CurrentImage = None
+                    if self.IsMjpegCandidate:
+                        # Wake any viewers waiting on an unsupported stream immediately.
+                        self.ImageReady.set()
+                    else:
+                        self.ImageReady.clear()
                     self.IsCaptureThreadRunning = False
-                    shouldClearCurrentImage = True
-            # And ensure that the current image is cleaned up, so clients don't get a stale image.
-            if shouldClearCurrentImage:
-                self.CurrentImage = None
             self.Logger.info("QuickCam capture thread exit.")
 
 
@@ -623,8 +661,9 @@ class QuickCam_WebSocket:
 # Implements the websocket camera for any jmpeg URL.
 class QuickCam_Jmpeg:
 
-    def __init__(self, logger:logging.Logger):
+    def __init__(self, logger:logging.Logger, isCandidate:bool=False):
         self.Logger = logger
+        self.IsCandidate = isCandidate
         self.HttpResult:HttpResultOrNone = None #pyright: ignore[reportAttributeAccessIssue]
         self.IsFirstImagePull = True
         self.JpegHeaderFixMode = WebcamUtil.c_JpegHeaderFixModeUnknown
@@ -635,6 +674,9 @@ class QuickCam_Jmpeg:
     # Connects to the server.
     # This will throw an exception if it fails.
     def Connect(self, url:str) -> None:
+        if self.IsCandidate:
+            self.HttpResult = WebcamUtil.OpenCameraEndpoint(url, timeoutSec=2.0)
+            return
         # We don't need to worry about parsing a user name and password, because we will just keep it in the normal URL.
         # We support both http and https, so we will just replace the jmpeg:// with http:// or https://.
         url = url.replace("jmpeg://", "http://")
@@ -655,10 +697,22 @@ class QuickCam_Jmpeg:
             raise Exception(f"QuickCam_Jmpeg failed to get a valid OctoHttpRequest result. Status code: {self.HttpResult.StatusCode}")
 
         # Try to get an image from the stream using the common logic.
-        result = WebcamUtil.GetSnapshotFromStream(self.Logger, self.HttpResult, validateMultiStreamHeader=self.IsFirstImagePull)
-        self.IsFirstImagePull = False
+        boundary = None
+        if self.IsCandidate and self.IsFirstImagePull:
+            header = Message()
+            header["Content-Type"] = self.HttpResult.Headers.get("Content-Type", "")
+            value = header.get_boundary()
+            if header.get_content_type() != "multipart/x-mixed-replace" or not value:
+                raise ValueError("Expected an MJPEG stream with a boundary.")
+            boundary = value.encode("ascii")
+        result = WebcamUtil.GetSnapshotFromStream(self.Logger, self.HttpResult, validateMultiStreamHeader=self.IsFirstImagePull, expectedBoundary=boundary)
         if result is None:
             raise Exception("QuickCam_Jmpeg failed to get an image from the stream.")
+        if self.IsCandidate and self.IsFirstImagePull:
+            # Some servers answer 200 even when they have no MJPEG producer.
+            if result.ContentType.lower().partition(";")[0].strip() != "image/jpeg" or not WebcamUtil.HasJpegMarkers(result.ImageBuffer):
+                raise ValueError("Expected a JPEG frame.")
+        self.IsFirstImagePull = False
 
         # We must use the ensure jpeg header info function to ensure the image is a valid jpeg.
         # We know, for example, the Elegoo OS webcam server doesn't send the jpeg header info properly.

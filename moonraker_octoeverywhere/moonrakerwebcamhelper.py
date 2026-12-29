@@ -8,6 +8,7 @@ import requests
 
 from octoeverywhere.sentry import Sentry
 from octoeverywhere.debugprofiler import DebugProfiler, DebugProfilerFeatures
+from octoeverywhere.Webcam.go2rtc import Go2Rtc
 from octoeverywhere.Webcam.webcamhelper import WebcamHelper
 from octoeverywhere.interfaces import IWebcamPlatformHelper, WebcamSettingItem
 
@@ -106,12 +107,7 @@ class MoonrakerWebcamHelper(IWebcamPlatformHelper):
                     return results
             # If we don't have auto settings enabled or we don't have any results, return what we have in memory.
             # This will either be the default values or a values that the user has set.
-            item = WebcamSettingItem("Default", self.SnapshotUrl, self.StreamUrl, self.FlipH, self.FlipV, self.Rotation)
-            # Validate the settings, but always return them.
-            item.Validate(self.Logger)
-            return [
-                item
-            ]
+            return [self.ManualSettings]
 
 
     # !! Interface Function !!
@@ -223,6 +219,10 @@ class MoonrakerWebcamHelper(IWebcamPlatformHelper):
                 self.Logger.error("MoonrakerWebcamHelper has an invalid rotation value "+str(self.Rotation)+", resetting the default.")
                 self.Config.SetInt(Config.WebcamSection, Config.WebcamRotation, 0)
                 self.Rotation = 0
+            # As with auto-discovered cameras, keep one object per configuration so viewers
+            # share their capture and capability cache until the settings are refreshed.
+            self.ManualSettings = WebcamSettingItem("Default", self.SnapshotUrl, self.StreamUrl, self.FlipH, self.FlipV, self.Rotation)
+            self.ManualSettings.Validate(self.Logger)
 
 
     # Does the settings update.
@@ -327,6 +327,8 @@ class MoonrakerWebcamHelper(IWebcamPlatformHelper):
 
             # Parse the settings.
             webcamSettings = WebcamSettingItem()
+            if isinstance(webcamApiItem.get("service"), str):
+                webcamSettings.Service = webcamApiItem["service"]
             if "name" in webcamApiItem:
                 webcamSettings.Name = webcamApiItem["name"]
             if "stream_url" in webcamApiItem:
@@ -419,6 +421,8 @@ class MoonrakerWebcamHelper(IWebcamPlatformHelper):
 
             # It seems they both always set streamUrl, which is good, because our snapshot logic can fallback to it.
             webcamSettings = WebcamSettingItem()
+            if isinstance(webcamSettingsObj.get("service"), str):
+                webcamSettings.Service = webcamSettingsObj["service"]
             if "name" in webcamSettingsObj:
                 webcamSettings.Name = webcamSettingsObj["name"]
 
@@ -539,8 +543,6 @@ class MoonrakerWebcamHelper(IWebcamPlatformHelper):
                 webcamSettings.Name = webcamSettingsObj["name"]
 
             # There seems to only be one URL, which can be the snapshot URL or the stream URL.
-            # Our _ValidateAndFixupWebCamSettings requires a stream url to be set, but it will try to figure out the snapshot URL
-            # if it's not set. So we will always set the URL for the stream, and sometimes the snapshot.
             # Note: It seems that most of the time, this URL is a stream URL.
             if "url" in webcamSettingsObj:
                 url:str = webcamSettingsObj["url"]
@@ -581,12 +583,11 @@ class MoonrakerWebcamHelper(IWebcamPlatformHelper):
     # Returns True if the settings are valid, otherwise False.
     def _ValidateAndFixupWebCamSettings(self, webcamSettings:WebcamSettingItem) -> bool:
         try:
-            # Stream URL is required.
-            if webcamSettings.StreamUrl is None or len(webcamSettings.StreamUrl) == 0:
+            if not webcamSettings.StreamUrl and not webcamSettings.SnapshotUrl:
                 return False
 
             # If the URL is relative, ensure the values start with a '/'. Mainsail works if they don't, but we expect them to.
-            if webcamSettings.StreamUrl.find("://") == -1 and webcamSettings.StreamUrl.startswith("/") is False:
+            if webcamSettings.StreamUrl and "://" not in webcamSettings.StreamUrl and not webcamSettings.StreamUrl.startswith("/"):
                 webcamSettings.StreamUrl = "/" + webcamSettings.StreamUrl
             # Do the same for the SnapshotUrl, if there is one.
             if webcamSettings.SnapshotUrl is not None and len(webcamSettings.SnapshotUrl) > 0:
@@ -596,30 +597,21 @@ class MoonrakerWebcamHelper(IWebcamPlatformHelper):
             # This is a fix for a Fluidd bug or something a user might do. The Fluidd UI defaults to /webcam?action... which results in nginx redirecting to /webcam/?action...
             # That's ok, but it makes us take an entire extra trip for webcam calls. So if we see it, we will correct it.
             # It also can break our local snapshot getting, if we don't follow redirects. (we didn't in the past but we do now.)
-            fixedStreamUrl = WebcamHelper.FixMissingSlashInWebcamUrlIfNeeded(self.Logger, webcamSettings.StreamUrl)
-            if fixedStreamUrl is not None:
-                webcamSettings.StreamUrl = fixedStreamUrl
-            if webcamSettings.SnapshotUrl is not None:
+            if webcamSettings.SnapshotUrl:
                 fixedSnapshotUrl = WebcamHelper.FixMissingSlashInWebcamUrlIfNeeded(self.Logger, webcamSettings.SnapshotUrl)
                 if fixedSnapshotUrl is not None:
                     webcamSettings.SnapshotUrl = fixedSnapshotUrl
 
-            # As of crowsnest 4.0, a common backend is camera-streamer, which supports WebRTC! This is a great choice because it's more efficient than jmpeg,
-            # but it's impossible to stream via our backend.. For the full portal connection we try to allow WebRTC to work over the WAN, but for OE service things
-            # like Live Links and Quick View, we need to use a jmpeg stream so we can proxy the video feed and not expose the user's home IP address.
-            # Thus, if we see the /webcam<*>/webrtc URL as the stream URL, we will replace it with the stream URL for OE's internal uses.
-            # Luckily, camera-stream also supports jmpeg streaming.
-            #
-            # This function also works with the snapper u1 custom firmware, which uses a different version of camera streamer.
-            #
-            # We dont need to update the snapshot URL, because camera-streamer has compat for /?action=snapshot -> /snapshot.
-            cameraStreamerJmpegUrl = WebcamHelper.DetectWebRTCStreamUrlAndTranslate(self.Logger, webcamSettings.StreamUrl)
-            if cameraStreamerJmpegUrl is not None:
-                webcamSettings.StreamUrl = cameraStreamerJmpegUrl
-
-            # Snapshot URL isn't required, but it's nice to have.
-            if webcamSettings.SnapshotUrl is None or len(webcamSettings.SnapshotUrl) == 0:
-                webcamSettings.SnapshotUrl = self._TryToFigureOutSnapshotUrl(webcamSettings.StreamUrl)
+            # Keep go2rtc's original URLs. Its HTTP endpoints are resolved lazily by WebcamHelper.
+            # Probing here would wake the camera for every discovery and persist guesses to the config.
+            streamUrl = webcamSettings.StreamUrl
+            if streamUrl and not Go2Rtc.IsService(webcamSettings.Service) and Go2Rtc.TryParse(streamUrl, webcamSettings.Service) is None:
+                streamUrl = WebcamHelper.FixMissingSlashInWebcamUrlIfNeeded(self.Logger, streamUrl) or streamUrl
+                # camera-streamer (including the U1) has separate MJPEG endpoints.
+                streamUrl = WebcamHelper.DetectWebRTCStreamUrlAndTranslate(self.Logger, streamUrl) or streamUrl
+                webcamSettings.StreamUrl = streamUrl
+                if not webcamSettings.SnapshotUrl:
+                    webcamSettings.SnapshotUrl = self._TryToFigureOutSnapshotUrl(streamUrl)
 
             # We have seen the rotation be a string in some cases, so ensure it's an int.
             if webcamSettings.Rotation is None or isinstance(webcamSettings.Rotation, str):
